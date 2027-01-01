@@ -5,6 +5,9 @@
 #include "include/platform.h"
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef LENO_IOS_STATIC_FFI
+#define system(cmd) (-1)
+#endif
 #include <string.h>
 // ★ 2026-10-14：报错/警告文案统一入口要用 vsnprintf（见 error_add_fmt 一族 ✓）
 #include <stdarg.h>
