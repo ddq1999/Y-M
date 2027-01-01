@@ -55,6 +55,92 @@ static void bind_vm_thread(void) {
     current_exec_vm = &vm;
 }
 
+// ============================================================================
+// Single dedicated VM OS thread (8 MB stack).
+// LenoLang's MethodTables (Atomic/String/Array/Dict/Struct/Number/...) and
+// libcurl's collect buffers are THREAD_LOCAL. Running every VM operation on
+// one persistent OS thread guarantees 100% consistent TLS state (GCD worker
+// queues may hop between OS threads between calls).
+// ============================================================================
+typedef void (*YMJobFn)(void* ctx);
+
+typedef struct {
+    YMJobFn fn;
+    void* ctx;
+    int done;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} YMJob;
+
+static pthread_once_t g_vm_thread_once = PTHREAD_ONCE_INIT;
+static pthread_t g_vm_thread;
+static pthread_mutex_t g_q_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_q_cv = PTHREAD_COND_INITIALIZER;
+static YMJob* g_q_head = NULL;
+
+static void* ym_vm_thread_main(void* arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_q_mu);
+        while (!g_q_head) {
+            pthread_cond_wait(&g_q_cv, &g_q_mu);
+        }
+        YMJob* job = g_q_head;
+        g_q_head = NULL;
+        pthread_mutex_unlock(&g_q_mu);
+
+        if (job && job->fn) {
+            job->fn(job->ctx);
+        }
+        if (job) {
+            pthread_mutex_lock(&job->mu);
+            job->done = 1;
+            pthread_cond_signal(&job->cv);
+            pthread_mutex_unlock(&job->mu);
+        }
+    }
+    return NULL;
+}
+
+static void ym_start_vm_thread(void) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    pthread_create(&g_vm_thread, &attr, ym_vm_thread_main, NULL);
+    pthread_attr_destroy(&attr);
+}
+
+static void ym_run_on_vm_thread(YMJobFn fn, void* ctx) {
+    pthread_once(&g_vm_thread_once, ym_start_vm_thread);
+    if (pthread_equal(pthread_self(), g_vm_thread)) {
+        fn(ctx);
+        return;
+    }
+    YMJob job;
+    job.fn = fn;
+    job.ctx = ctx;
+    job.done = 0;
+    pthread_mutex_init(&job.mu, NULL);
+    pthread_cond_init(&job.cv, NULL);
+
+    // Serialize callers onto the single VM thread (one job in flight at a time).
+    pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&g_q_mu);
+    g_q_head = &job;
+    pthread_cond_signal(&g_q_cv);
+    pthread_mutex_unlock(&g_q_mu);
+
+    pthread_mutex_lock(&job.mu);
+    while (!job.done) {
+        pthread_cond_wait(&job.cv, &job.mu);
+    }
+    pthread_mutex_unlock(&job.mu);
+    pthread_mutex_unlock(&g_lock);
+
+    pthread_mutex_destroy(&job.mu);
+    pthread_cond_destroy(&job.cv);
+}
+
 static void set_err(const char* msg) {
     if (!msg) msg = "unknown error";
     strncpy(g_last_err, msg, sizeof(g_last_err) - 1);
@@ -321,64 +407,72 @@ static ObjModule* load_and_check_module(const char* path, char* err_buf, int err
     return mod;
 }
 
+typedef struct { const char* path; } CtxStrIn;
+typedef struct { const char* path; int ok; } CtxPathOk;
+typedef struct { const char* path; char* err_out; int err_cap; int ok; } CtxVerify;
+typedef struct { int out; } CtxIntOut;
+typedef struct { char* out; } CtxStrOut;
+typedef struct { const char* src; char* out; } CtxSrcStr;
+typedef struct { const char* src; const char* kw; int limit; char* out; } CtxSearch;
+typedef struct { const char* src; const char* id; char* out; } CtxSrcIdStr;
+typedef struct { const char* src; const char* id; const char* out_path; const char* mode; const char* row_json; int out; } CtxLyric;
+
+static void do_set_ca_bundle(void* p) {
+    CtxStrIn* c = (CtxStrIn*)p;
+    ym_static_set_ca_bundle(c->path);
+}
 void ym_bridge_set_ca_bundle(const char* ca_pem_path) {
-    pthread_mutex_lock(&g_lock);
-    ym_static_set_ca_bundle(ca_pem_path);
-    pthread_mutex_unlock(&g_lock);
+    CtxStrIn c = { ca_pem_path };
+    ym_run_on_vm_thread(do_set_ca_bundle, &c);
 }
 
+static void do_set_res_dir(void* p) {
+    CtxStrIn* c = (CtxStrIn*)p;
+    if (c->path) vm_set_res_dir(c->path);
+}
 void ym_bridge_set_res_dir(const char* res_dir_path) {
-    pthread_mutex_lock(&g_lock);
-    if (res_dir_path) {
-        vm_set_res_dir(res_dir_path);
+    CtxStrIn c = { res_dir_path };
+    ym_run_on_vm_thread(do_set_res_dir, &c);
+}
+
+static void do_init_or_reload(void* p) {
+    CtxPathOk* c = (CtxPathOk*)p;
+    ensure_vm_booted();
+    char err[512] = {0};
+    ObjModule* mod = load_and_check_module(c->path, err, sizeof(err));
+    if (!mod) {
+        set_err(err);
+        c->ok = 0;
+        return;
     }
-    pthread_mutex_unlock(&g_lock);
+    g_mod = mod;
+    g_mod_root = val_obj((Object*)mod);
+    set_err("");
+    c->ok = 1;
 }
 
 int ym_bridge_init(const char* sources_bin_path) {
-    pthread_mutex_lock(&g_lock);
-    ensure_vm_booted();
-    char err[512] = {0};
-    ObjModule* mod = load_and_check_module(sources_bin_path, err, sizeof(err));
-    if (!mod) {
-        set_err(err);
-        pthread_mutex_unlock(&g_lock);
-        return 0;
-    }
-    g_mod = mod;
-    g_mod_root = val_obj((Object*)mod);
-    set_err("");
-    pthread_mutex_unlock(&g_lock);
-    return 1;
+    CtxPathOk c = { sources_bin_path, 0 };
+    ym_run_on_vm_thread(do_init_or_reload, &c);
+    return c.ok;
 }
 
 int ym_bridge_reload(const char* sources_bin_path) {
-    pthread_mutex_lock(&g_lock);
-    ensure_vm_booted();
-    char err[512] = {0};
-    ObjModule* mod = load_and_check_module(sources_bin_path, err, sizeof(err));
-    if (!mod) {
-        set_err(err);
-        pthread_mutex_unlock(&g_lock);
-        return 0;
-    }
-    g_mod = mod;
-    g_mod_root = val_obj((Object*)mod);
-    set_err("");
-    pthread_mutex_unlock(&g_lock);
-    return 1;
+    CtxPathOk c = { sources_bin_path, 0 };
+    ym_run_on_vm_thread(do_init_or_reload, &c);
+    return c.ok;
 }
 
-int ym_bridge_verify_bin(const char* sources_bin_path, char* err_out, int err_cap) {
-    pthread_mutex_lock(&g_lock);
+static void do_verify_bin(void* p) {
+    CtxVerify* c = (CtxVerify*)p;
     ensure_vm_booted();
     char err[512] = {0};
     size_t plain_len = 0;
-    uint8_t* plain = decrypt_sources_bin(sources_bin_path, &plain_len, err, sizeof(err));
+    uint8_t* plain = decrypt_sources_bin(c->path, &plain_len, err, sizeof(err));
     if (!plain) {
-        if (err_out && err_cap > 0) snprintf(err_out, (size_t)err_cap, "%s", err);
-        pthread_mutex_unlock(&g_lock);
-        return 0;
+        if (c->err_out && c->err_cap > 0) snprintf(c->err_out, (size_t)c->err_cap, "%s", err);
+        c->ok = 0;
+        return;
     }
     ObjModule* mod = NULL;
     char* ver = NULL;
@@ -386,31 +480,36 @@ int ym_bridge_verify_bin(const char* sources_bin_path, char* err_out, int err_ca
     free(plain);
     free(ver);
     if (r != SERIALIZE_OK || !mod) {
-        if (err_out && err_cap > 0) snprintf(err_out, (size_t)err_cap, "字节码校验失败 (code=%d)", (int)r);
-        pthread_mutex_unlock(&g_lock);
-        return 0;
+        if (c->err_out && c->err_cap > 0) snprintf(c->err_out, (size_t)c->err_cap, "字节码校验失败 (code=%d)", (int)r);
+        c->ok = 0;
+        return;
     }
     Value local_root = val_obj((Object*)mod);
     gc_push_root(&local_root);
     if (vm_ensure_module_initialized(mod) != 0) {
         clear_vm_exception();
         gc_pop_root();
-        if (err_out && err_cap > 0) snprintf(err_out, (size_t)err_cap, "模块初始化失败: %s", g_last_err);
-        pthread_mutex_unlock(&g_lock);
-        return 0;
+        if (c->err_out && c->err_cap > 0) snprintf(c->err_out, (size_t)c->err_cap, "模块初始化失败: %s", g_last_err);
+        c->ok = 0;
+        return;
     }
     Value abi_out = val_null();
     if (!vm_call_module_export(mod, "abi", 0, NULL, &abi_out) ||
         !val_is_int(abi_out) || (int)val_as_num(abi_out) != 2) {
         clear_vm_exception();
         gc_pop_root();
-        if (err_out && err_cap > 0) snprintf(err_out, (size_t)err_cap, "ABI 版本不兼容");
-        pthread_mutex_unlock(&g_lock);
-        return 0;
+        if (c->err_out && c->err_cap > 0) snprintf(c->err_out, (size_t)c->err_cap, "ABI 版本不兼容");
+        c->ok = 0;
+        return;
     }
     gc_pop_root();
-    pthread_mutex_unlock(&g_lock);
-    return 1;
+    c->ok = 1;
+}
+
+int ym_bridge_verify_bin(const char* sources_bin_path, char* err_out, int err_cap) {
+    CtxVerify c = { sources_bin_path, err_out, err_cap, 0 };
+    ym_run_on_vm_thread(do_verify_bin, &c);
+    return c.ok;
 }
 
 static char g_last_diag_combined[768] = {0};
@@ -431,140 +530,170 @@ const char* ym_bridge_last_diag(void) {
     return g_last_diag_combined;
 }
 
-int ym_bridge_abi(void) {
-    pthread_mutex_lock(&g_lock);
+static void do_abi(void* p) {
+    CtxIntOut* c = (CtxIntOut*)p;
     bind_vm_thread();
-    if (!g_mod) { pthread_mutex_unlock(&g_lock); return 0; }
+    if (!g_mod) { c->out = 0; return; }
     Value out = val_null();
-    int ok = vm_call_module_export(g_mod, "abi", 0, NULL, &out);
-    if (!ok) { clear_vm_exception(); pthread_mutex_unlock(&g_lock); return 0; }
-    int abi = val_is_int(out) ? (int)val_as_num(out) : 0;
-    pthread_mutex_unlock(&g_lock);
-    return abi;
+    if (!vm_call_module_export(g_mod, "abi", 0, NULL, &out)) {
+        clear_vm_exception();
+        c->out = 0;
+        return;
+    }
+    c->out = val_is_int(out) ? (int)val_as_num(out) : 0;
+}
+int ym_bridge_abi(void) {
+    CtxIntOut c = { 0 };
+    ym_run_on_vm_thread(do_abi, &c);
+    return c.out;
 }
 
-char* ym_bridge_version(void) {
-    pthread_mutex_lock(&g_lock);
+static void do_version(void* p) {
+    CtxStrOut* c = (CtxStrOut*)p;
     bind_vm_thread();
-    if (!g_mod) { pthread_mutex_unlock(&g_lock); return dup_str(""); }
+    if (!g_mod) { c->out = dup_str(""); return; }
     Value out = val_null();
     if (!vm_call_module_export(g_mod, "version", 0, NULL, &out)) {
         clear_vm_exception();
-        pthread_mutex_unlock(&g_lock);
-        return dup_str("");
+        c->out = dup_str("");
+        return;
     }
-    char* s = (val_is_obj(out) && val_as_obj(out)->type == OBJ_STRING)
+    c->out = (val_is_obj(out) && val_as_obj(out)->type == OBJ_STRING)
         ? dup_str(((ObjString*)val_as_obj(out))->chars)
         : dup_str("");
-    pthread_mutex_unlock(&g_lock);
-    return s;
+}
+char* ym_bridge_version(void) {
+    CtxStrOut c = { NULL };
+    ym_run_on_vm_thread(do_version, &c);
+    return c.out ? c.out : dup_str("");
 }
 
-char* ym_bridge_sources_json(void) {
-    pthread_mutex_lock(&g_lock);
+static void do_sources(void* p) {
+    CtxStrOut* c = (CtxStrOut*)p;
     bind_vm_thread();
-    if (!g_mod) { pthread_mutex_unlock(&g_lock); return dup_str("[]"); }
+    if (!g_mod) { c->out = dup_str("[]"); return; }
     Value out = val_null();
     if (!vm_call_module_export(g_mod, "sources", 0, NULL, &out)) {
         clear_vm_exception();
-        pthread_mutex_unlock(&g_lock);
-        return dup_str("[]");
+        c->out = dup_str("[]");
+        return;
     }
     StrBuf sb = {0};
     sb_value_as_json(&sb, out);
-    pthread_mutex_unlock(&g_lock);
-    return sb.buf ? sb.buf : dup_str("[]");
+    c->out = sb.buf ? sb.buf : dup_str("[]");
+}
+char* ym_bridge_sources_json(void) {
+    CtxStrOut c = { NULL };
+    ym_run_on_vm_thread(do_sources, &c);
+    return c.out ? c.out : dup_str("[]");
 }
 
-char* ym_bridge_headers_json(const char* src) {
-    pthread_mutex_lock(&g_lock);
+static void do_headers(void* p) {
+    CtxSrcStr* c = (CtxSrcStr*)p;
     bind_vm_thread();
-    if (!g_mod || !src) { pthread_mutex_unlock(&g_lock); return dup_str("[]"); }
-    Value args[1] = { val_obj((Object*)str_copy(src, (int)strlen(src))) };
+    if (!g_mod || !c->src) { c->out = dup_str("[]"); return; }
+    Value args[1] = { val_obj((Object*)str_copy(c->src, (int)strlen(c->src))) };
     Value out = val_null();
     if (!vm_call_module_export(g_mod, "headers", 1, args, &out)) {
         clear_vm_exception();
-        pthread_mutex_unlock(&g_lock);
-        return dup_str("[]");
+        c->out = dup_str("[]");
+        return;
     }
     StrBuf sb = {0};
     sb_value_as_json(&sb, out);
-    pthread_mutex_unlock(&g_lock);
-    return sb.buf ? sb.buf : dup_str("[]");
+    c->out = sb.buf ? sb.buf : dup_str("[]");
+}
+char* ym_bridge_headers_json(const char* src) {
+    CtxSrcStr c = { src, NULL };
+    ym_run_on_vm_thread(do_headers, &c);
+    return c.out ? c.out : dup_str("[]");
 }
 
 void ym_bridge_cancel_search(void) {
     if (g_cancel) g_cancel->value = 1;
 }
 
-char* ym_bridge_search_json(const char* src, const char* keyword, int limit) {
-    pthread_mutex_lock(&g_lock);
+static void do_search(void* p) {
+    CtxSearch* c = (CtxSearch*)p;
     bind_vm_thread();
-    if (!g_mod || !src || !keyword) { pthread_mutex_unlock(&g_lock); return dup_str("[]"); }
-    if (!g_cancel) g_cancel = atomic_new(0);
+    if (!g_mod || !c->src || !c->kw) { c->out = dup_str("[]"); return; }
+    if (!g_cancel) {
+        g_cancel = atomic_new(0);
+        g_cancel_root = val_obj((Object*)g_cancel);
+    }
     g_cancel->value = 0;
     set_err("");
     ym_static_reset_diag();
 
     Value args[5];
-    args[0] = val_obj((Object*)str_copy(src, (int)strlen(src)));
-    args[1] = val_obj((Object*)str_copy(keyword, (int)strlen(keyword)));
-    args[2] = val_int(limit > 0 ? limit : 30);
+    args[0] = val_obj((Object*)str_copy(c->src, (int)strlen(c->src)));
+    args[1] = val_obj((Object*)str_copy(c->kw, (int)strlen(c->kw)));
+    args[2] = val_int(c->limit > 0 ? c->limit : 30);
     args[3] = val_obj((Object*)g_cancel);
-    args[4] = val_null(); // ch (optional progress channel)
+    args[4] = val_null();
 
     Value out = val_null();
     if (!vm_call_module_export(g_mod, "search", 5, args, &out)) {
         clear_vm_exception();
-        pthread_mutex_unlock(&g_lock);
-        return dup_str("[]");
+        c->out = dup_str("[]");
+        return;
     }
     StrBuf sb = {0};
     sb_value_as_json(&sb, out);
-    pthread_mutex_unlock(&g_lock);
-    return sb.buf ? sb.buf : dup_str("[]");
+    c->out = sb.buf ? sb.buf : dup_str("[]");
+}
+char* ym_bridge_search_json(const char* src, const char* keyword, int limit) {
+    CtxSearch c = { src, keyword, limit, NULL };
+    ym_run_on_vm_thread(do_search, &c);
+    return c.out ? c.out : dup_str("[]");
 }
 
-char* ym_bridge_direct_url(const char* src, const char* song_id) {
-    pthread_mutex_lock(&g_lock);
+static void do_direct_url(void* p) {
+    CtxSrcIdStr* c = (CtxSrcIdStr*)p;
     bind_vm_thread();
-    if (!g_mod || !src || !song_id) { pthread_mutex_unlock(&g_lock); return dup_str(""); }
+    if (!g_mod || !c->src || !c->id) { c->out = dup_str(""); return; }
     Value args[2] = {
-        val_obj((Object*)str_copy(src, (int)strlen(src))),
-        val_obj((Object*)str_copy(song_id, (int)strlen(song_id)))
+        val_obj((Object*)str_copy(c->src, (int)strlen(c->src))),
+        val_obj((Object*)str_copy(c->id, (int)strlen(c->id)))
     };
     Value out = val_null();
     if (!vm_call_module_export(g_mod, "directurl", 2, args, &out)) {
         clear_vm_exception();
-        pthread_mutex_unlock(&g_lock);
-        return dup_str("");
+        c->out = dup_str("");
+        return;
     }
-    char* s = (val_is_obj(out) && val_as_obj(out)->type == OBJ_STRING)
+    c->out = (val_is_obj(out) && val_as_obj(out)->type == OBJ_STRING)
         ? dup_str(((ObjString*)val_as_obj(out))->chars)
         : dup_str("");
-    pthread_mutex_unlock(&g_lock);
-    return s;
+}
+char* ym_bridge_direct_url(const char* src, const char* song_id) {
+    CtxSrcIdStr c = { src, song_id, NULL };
+    ym_run_on_vm_thread(do_direct_url, &c);
+    return c.out ? c.out : dup_str("");
 }
 
-char* ym_bridge_cover_url(const char* src, const char* song_id) {
-    pthread_mutex_lock(&g_lock);
+static void do_cover_url(void* p) {
+    CtxSrcIdStr* c = (CtxSrcIdStr*)p;
     bind_vm_thread();
-    if (!g_mod || !src || !song_id) { pthread_mutex_unlock(&g_lock); return dup_str(""); }
+    if (!g_mod || !c->src || !c->id) { c->out = dup_str(""); return; }
     Value args[2] = {
-        val_obj((Object*)str_copy(src, (int)strlen(src))),
-        val_obj((Object*)str_copy(song_id, (int)strlen(song_id)))
+        val_obj((Object*)str_copy(c->src, (int)strlen(c->src))),
+        val_obj((Object*)str_copy(c->id, (int)strlen(c->id)))
     };
     Value out = val_null();
     if (!vm_call_module_export(g_mod, "coverurl", 2, args, &out)) {
         clear_vm_exception();
-        pthread_mutex_unlock(&g_lock);
-        return dup_str("");
+        c->out = dup_str("");
+        return;
     }
-    char* s = (val_is_obj(out) && val_as_obj(out)->type == OBJ_STRING)
+    c->out = (val_is_obj(out) && val_as_obj(out)->type == OBJ_STRING)
         ? dup_str(((ObjString*)val_as_obj(out))->chars)
         : dup_str("");
-    pthread_mutex_unlock(&g_lock);
-    return s;
+}
+char* ym_bridge_cover_url(const char* src, const char* song_id) {
+    CtxSrcIdStr c = { src, song_id, NULL };
+    ym_run_on_vm_thread(do_cover_url, &c);
+    return c.out ? c.out : dup_str("");
 }
 
 // Minimal JSON string-array parser for row_json: ["id","name",...]
@@ -613,32 +742,36 @@ static ObjArray* parse_string_array_json(const char* json) {
     return arr;
 }
 
-int ym_bridge_save_lyric(const char* src, const char* song_id, const char* out_path,
-                         const char* mode, const char* row_json) {
-    pthread_mutex_lock(&g_lock);
+static void do_save_lyric(void* p) {
+    CtxLyric* c = (CtxLyric*)p;
     bind_vm_thread();
-    if (!g_mod || !src || !song_id || !out_path) {
-        pthread_mutex_unlock(&g_lock);
-        return 0;
+    if (!g_mod || !c->src || !c->id || !c->out_path) {
+        c->out = 0;
+        return;
     }
-    if (!mode || !mode[0]) mode = "both";
-    ObjArray* row_arr = parse_string_array_json(row_json ? row_json : "[]");
+    const char* mode = (c->mode && c->mode[0]) ? c->mode : "both";
+    ObjArray* row_arr = parse_string_array_json(c->row_json ? c->row_json : "[]");
     Value args[5] = {
-        val_obj((Object*)str_copy(src, (int)strlen(src))),
-        val_obj((Object*)str_copy(song_id, (int)strlen(song_id))),
-        val_obj((Object*)str_copy(out_path, (int)strlen(out_path))),
+        val_obj((Object*)str_copy(c->src, (int)strlen(c->src))),
+        val_obj((Object*)str_copy(c->id, (int)strlen(c->id))),
+        val_obj((Object*)str_copy(c->out_path, (int)strlen(c->out_path))),
         val_obj((Object*)str_copy(mode, (int)strlen(mode))),
         val_obj((Object*)row_arr)
     };
     Value out = val_null();
     if (!vm_call_module_export(g_mod, "savelyric", 5, args, &out)) {
         clear_vm_exception();
-        pthread_mutex_unlock(&g_lock);
-        return 0;
+        c->out = 0;
+        return;
     }
-    int bytes = val_is_int(out) ? (int)val_as_num(out) : 0;
-    pthread_mutex_unlock(&g_lock);
-    return bytes;
+    c->out = val_is_int(out) ? (int)val_as_num(out) : 0;
+}
+
+int ym_bridge_save_lyric(const char* src, const char* song_id, const char* out_path,
+                         const char* mode, const char* row_json) {
+    CtxLyric c = { src, song_id, out_path, mode, row_json, 0 };
+    ym_run_on_vm_thread(do_save_lyric, &c);
+    return c.out;
 }
 
 void ym_bridge_free_string(char* str) {
