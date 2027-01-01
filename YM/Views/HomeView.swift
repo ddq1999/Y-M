@@ -26,8 +26,8 @@ struct HomeView: View {
                             HStack(spacing: 10) {
                                 ForEach(hotKeywords, id: \.self) { kw in
                                     Button {
+                                        sourceService.pendingSearchKeyword = kw
                                         onGoSearch()
-                                        NotificationCenter.default.post(name: .ymQuickSearch, object: kw)
                                     } label: {
                                         HStack(spacing: 6) {
                                             Image(systemName: "magnifyingglass")

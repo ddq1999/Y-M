@@ -25,6 +25,8 @@ int ym_bridge_verify_bin(const char* sources_bin_path, char* err_out, int err_ca
 
 // Last error message from bridge operations (never NULL).
 const char* ym_bridge_last_error(void);
+// Last network/curl + VM diagnostic string (never NULL).
+const char* ym_bridge_last_diag(void);
 
 // Plugin metadata.
 int ym_bridge_abi(void);

@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <iconv.h>
@@ -48,6 +49,56 @@ static _Thread_local size_t g_body_len = 0, g_body_cap = 0;
 static _Thread_local char* g_hdr = NULL;
 static _Thread_local size_t g_hdr_len = 0, g_hdr_cap = 0;
 
+// Diagnostic state for last curl request (guarded lazily / atomic-safe single bridge queue)
+static int g_last_curl_rc = -999;
+static long g_last_http_code = 0;
+static size_t g_last_resp_bytes = 0;
+static char g_last_curl_err[160] = {0};
+static char g_last_eff_url[256] = {0};
+static char g_diag_buf[512] = {0};
+
+void ym_static_reset_diag(void) {
+    g_last_curl_rc = -999;
+    g_last_http_code = 0;
+    g_last_resp_bytes = 0;
+    g_last_curl_err[0] = '\0';
+    g_last_eff_url[0] = '\0';
+    g_diag_buf[0] = '\0';
+}
+
+const char* ym_static_last_diag(void) {
+    if (g_last_curl_rc == -999) {
+        return "尚未发起网络请求";
+    }
+    snprintf(g_diag_buf, sizeof(g_diag_buf),
+             "curl=%d(%s) http=%ld bytes=%zu url=%.120s",
+             g_last_curl_rc,
+             g_last_curl_err[0] ? g_last_curl_err : "ok",
+             g_last_http_code,
+             g_last_resp_bytes,
+             g_last_eff_url);
+    return g_diag_buf;
+}
+
+static void record_curl_diag(CURL* eh, CURLcode rc, size_t body_len) {
+    g_last_curl_rc = (int)rc;
+    g_last_resp_bytes = body_len;
+    const char* em = curl_easy_strerror(rc);
+    strncpy(g_last_curl_err, em ? em : "", sizeof(g_last_curl_err) - 1);
+    g_last_curl_err[sizeof(g_last_curl_err) - 1] = '\0';
+    long code = 0;
+    if (curl_easy_getinfo(eh, CURLINFO_RESPONSE_CODE, &code) == CURLE_OK) {
+        g_last_http_code = code;
+    } else {
+        g_last_http_code = 0;
+    }
+    char* eff = NULL;
+    if (curl_easy_getinfo(eh, CURLINFO_EFFECTIVE_URL, &eff) == CURLE_OK && eff) {
+        strncpy(g_last_eff_url, eff, sizeof(g_last_eff_url) - 1);
+        g_last_eff_url[sizeof(g_last_eff_url) - 1] = '\0';
+    }
+}
+
 static size_t ym_append(char** buf, size_t* len, size_t* cap, const char* data, size_t n) {
     if (*len + n + 1 > *cap) {
         size_t nc = *cap ? *cap * 2 : 65536;
@@ -88,7 +139,9 @@ int l3_curl_perform_collect(void* h) {
     curl_easy_setopt(eh, CURLOPT_HEADERFUNCTION, ym_hdr_cb);
     curl_easy_setopt(eh, CURLOPT_WRITEDATA, NULL);
     curl_easy_setopt(eh, CURLOPT_HEADERDATA, NULL);
-    return (int)curl_easy_perform(eh);
+    CURLcode rc = curl_easy_perform(eh);
+    record_curl_diag(eh, rc, g_body_len);
+    return (int)rc;
 }
 
 int l3_curl_last_body(char* out, int cap) {
@@ -114,7 +167,9 @@ static CURLcode ym_curl_easy_perform(CURL* eh) {
     if (eh && g_ym_ca_bundle[0] != '\0') {
         curl_easy_setopt(eh, CURLOPT_CAINFO, g_ym_ca_bundle);
     }
-    return curl_easy_perform(eh);
+    CURLcode rc = curl_easy_perform(eh);
+    if (eh) record_curl_diag(eh, rc, g_body_len);
+    return rc;
 }
 
 // ---------- External declarations for crypto_native.c & zlib_dll.c ----------

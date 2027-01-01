@@ -4,6 +4,8 @@ struct SettingsView: View {
     @EnvironmentObject private var sourceService: LenoSourceService
     @EnvironmentObject private var player: AudioPlayerService
     @EnvironmentObject private var downloads: DownloadManager
+    @State private var diagText: String = ""
+    @State private var isTestingDiag = false
 
     var body: some View {
         NavigationStack {
@@ -87,6 +89,34 @@ struct SettingsView: View {
 
                 Section("存储空间") {
                     LabeledContent("离线音频占用", value: ByteCountFormatter.string(fromByteCount: downloads.totalCacheBytes(), countStyle: .file))
+                }
+
+                Section("网络与音源诊断") {
+                    Button {
+                        isTestingDiag = true
+                        diagText = "正在测试酷我搜索…"
+                        Task {
+                            let res = await sourceService.runDiagnostic()
+                            await MainActor.run {
+                                diagText = res
+                                isTestingDiag = false
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Label("测试搜索连通性（晴天）", systemImage: "stethoscope")
+                            Spacer()
+                            if isTestingDiag { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .disabled(isTestingDiag)
+
+                    if !diagText.isEmpty {
+                        Text(diagText)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
                 }
 
                 Section("关于 Y M") {

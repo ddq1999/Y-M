@@ -15,6 +15,8 @@
 #include <pthread.h>
 
 extern void ym_static_set_ca_bundle(const char* path);
+extern void ym_static_reset_diag(void);
+extern const char* ym_static_last_diag(void);
 extern int cn_aes_cbc_decrypt(const char* key, int klen, const char* iv,
                               const char* in, int n, char* out);
 
@@ -411,8 +413,22 @@ int ym_bridge_verify_bin(const char* sources_bin_path, char* err_out, int err_ca
     return 1;
 }
 
+static char g_last_diag_combined[768] = {0};
+
 const char* ym_bridge_last_error(void) {
     return g_last_err;
+}
+
+const char* ym_bridge_last_diag(void) {
+    const char* net = ym_static_last_diag();
+    if (g_last_err[0] != '\0') {
+        snprintf(g_last_diag_combined, sizeof(g_last_diag_combined),
+                 "vm=%s | %s", g_last_err, net ? net : "");
+    } else {
+        snprintf(g_last_diag_combined, sizeof(g_last_diag_combined),
+                 "%s", net ? net : "");
+    }
+    return g_last_diag_combined;
 }
 
 int ym_bridge_abi(void) {
@@ -487,6 +503,8 @@ char* ym_bridge_search_json(const char* src, const char* keyword, int limit) {
     if (!g_mod || !src || !keyword) { pthread_mutex_unlock(&g_lock); return dup_str("[]"); }
     if (!g_cancel) g_cancel = atomic_new(0);
     g_cancel->value = 0;
+    set_err("");
+    ym_static_reset_diag();
 
     Value args[5];
     args[0] = val_obj((Object*)str_copy(src, (int)strlen(src)));

@@ -14,6 +14,9 @@ final class LenoSourceService: ObservableObject {
     @Published private(set) var isCheckingUpdate = false
     @Published private(set) var updateAvailableVersion: String?
     @Published private(set) var updateNotice: String?
+    @Published var pendingSearchKeyword: String?
+    @Published private(set) var lastSearchDiag: String = ""
+    @Published private(set) var searchProgressText: String = ""
 
     private let bridgeQueue = DispatchQueue(label: "ym.leno.bridge", qos: .userInitiated)
     private let remoteBases = [
@@ -107,24 +110,44 @@ final class LenoSourceService: ObservableObject {
             ? sourceIDs!
             : sources.filter(\.available).map(\.id)
 
-        return await withCheckedContinuation { cont in
-            bridgeQueue.async {
-                var allSongs: [Song] = []
-                var seen = Set<String>()
-                for src in targetSources {
+        let sourceNames = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0.name) })
+        var allSongs: [Song] = []
+        var seen = Set<String>()
+        var diags: [String] = []
+
+        for src in targetSources {
+            guard !Task.isCancelled else { break }
+            self.searchProgressText = "正在搜索 \(sourceNames[src] ?? src)…"
+            let (rows, diag): ([[String]], String) = await withCheckedContinuation { cont in
+                bridgeQueue.async {
                     let raw = Self.readOwnedString(ym_bridge_search_json(src, trimmed, Int32(limitPerSource)))
-                    let rows = Self.decodeStringMatrix(raw)
-                    for row in rows {
-                        if let song = Song.from(row: row, fallbackSource: src), !seen.contains(song.uid) {
-                            seen.insert(song.uid)
-                            allSongs.append(song)
-                        }
+                    let d = String(cString: ym_bridge_last_diag())
+                    cont.resume(returning: (Self.decodeStringMatrix(raw), d))
+                }
+            }
+            if !rows.isEmpty {
+                for row in rows {
+                    if let song = Song.from(row: row, fallbackSource: src), !seen.contains(song.uid) {
+                        seen.insert(song.uid)
+                        allSongs.append(song)
                     }
                 }
-                // Prefer lossless tracks slightly when titles match
-                cont.resume(returning: allSongs)
+            } else if !diag.isEmpty {
+                diags.append("\(sourceNames[src] ?? src): \(diag)")
             }
         }
+        self.searchProgressText = ""
+        self.lastSearchDiag = diags.joined(separator: "\n")
+        return allSongs
+    }
+
+    func runDiagnostic() async -> String {
+        guard isReady else { return "音源未就绪：\(lastError ?? "未知原因")" }
+        let found = await search(keyword: "晴天", sourceIDs: ["kuwo"], limitPerSource: 3)
+        if !found.isEmpty {
+            return "酷我搜索正常，返回 \(found.count) 条结果（示例：\(found[0].name) - \(found[0].artist)）"
+        }
+        return lastSearchDiag.isEmpty ? "返回 0 条且无诊断信息" : lastSearchDiag
     }
 
     func cancelSearch() {
