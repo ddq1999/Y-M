@@ -1,8 +1,10 @@
 import SwiftUI
+import SwiftData
 
 struct RootView: View {
     @EnvironmentObject private var player: AudioPlayerService
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var libraryStore: LibraryStateStore
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selectedTab: Tab = .home
 
@@ -31,7 +33,7 @@ struct RootView: View {
             }
             .tabViewStyle(.sidebarAdaptable)
 
-            // Floating mini player bar positioned cleanly above tab bar on iPhone
+            // Floating mini player bar positioned cleanly above tab bar on iPhone / centered on iPad
             VStack(spacing: 8) {
                 if let toast = downloads.toastMessage {
                     Text(toast)
@@ -55,5 +57,56 @@ struct RootView: View {
             NowPlayingView()
                 .presentationDragIndicator(.hidden)
         }
+        .sheet(item: $libraryStore.songForPlaylistPicker) { song in
+            GlobalPlaylistPickerSheet(song: song)
+        }
+    }
+}
+
+private struct GlobalPlaylistPickerSheet: View {
+    let song: Song
+    @EnvironmentObject private var libraryStore: LibraryStateStore
+    @Environment(\.dismiss) private var dismiss
+    @Query(sort: \UserPlaylist.createdAt, order: .reverse) private var playlists: [UserPlaylist]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if playlists.isEmpty {
+                    ContentUnavailableView(
+                        "还没有歌单",
+                        systemImage: "music.note.list",
+                        description: Text("可在「资料库」右上角「+」创建歌单")
+                    )
+                } else {
+                    ForEach(playlists) { pl in
+                        Button {
+                            libraryStore.add(song, to: pl)
+                            dismiss()
+                        } label: {
+                            Label {
+                                VStack(alignment: .leading) {
+                                    Text(pl.name)
+                                    Text("\(pl.tracks.count) 首歌曲")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } icon: {
+                                Image(systemName: "music.note.list")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("添加到歌单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }

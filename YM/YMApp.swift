@@ -6,6 +6,7 @@ struct YMApp: App {
     @StateObject private var sourceService = LenoSourceService.shared
     @StateObject private var player = AudioPlayerService.shared
     @StateObject private var downloads = DownloadManager.shared
+    @StateObject private var libraryStore = LibraryStateStore.shared
 
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
@@ -29,11 +30,13 @@ struct YMApp: App {
                 .environmentObject(sourceService)
                 .environmentObject(player)
                 .environmentObject(downloads)
+                .environmentObject(libraryStore)
                 .tint(Color(red: 0.98, green: 0.24, blue: 0.36))
                 .task {
                     let ctx = sharedModelContainer.mainContext
                     player.attachModelContext(ctx)
                     downloads.attachModelContext(ctx)
+                    libraryStore.attachModelContext(ctx)
                     await sourceService.bootstrap()
                     // Silent background check for hot-updated sources.bin
                     await sourceService.checkForUpdates(autoInstall: false)

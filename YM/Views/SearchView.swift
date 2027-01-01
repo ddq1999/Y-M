@@ -155,7 +155,7 @@ struct SearchView: View {
                     }
                 } else {
                     List {
-                        ForEach(displayedResults) { song in
+                        ForEach(displayedResults, id: \.uid) { song in
                             SongRowView(song: song, isActive: player.currentSong?.uid == song.uid) {
                                 player.play(song: song, inQueue: displayedResults)
                             }
@@ -163,6 +163,7 @@ struct SearchView: View {
                         Color.clear.frame(height: 110).listRowSeparator(.hidden)
                     }
                     .listStyle(.plain)
+                    .scrollDismissesKeyboard(.immediately)
                 }
             }
             .navigationTitle("搜索")

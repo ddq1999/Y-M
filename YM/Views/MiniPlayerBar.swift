@@ -2,11 +2,12 @@ import SwiftUI
 
 struct MiniPlayerBar: View {
     @EnvironmentObject private var player: AudioPlayerService
+    @ObservedObject private var clock = PlaybackClock.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     private var progress: Double {
-        guard player.duration > 0 else { return 0 }
-        return min(max(player.currentTime / player.duration, 0), 1)
+        guard clock.duration > 0 else { return 0 }
+        return min(max(clock.currentTime / clock.duration, 0), 1)
     }
 
     var body: some View {
@@ -86,6 +87,7 @@ struct MiniPlayerBar: View {
                 .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
             }
             .buttonStyle(.plain)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .frame(maxWidth: sizeClass == .regular ? 540 : .infinity)
             .padding(.horizontal, 12)
         }

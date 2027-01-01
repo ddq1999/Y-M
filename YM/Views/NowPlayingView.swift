@@ -4,10 +4,10 @@ import SwiftData
 struct NowPlayingView: View {
     @EnvironmentObject private var player: AudioPlayerService
     @EnvironmentObject private var downloads: DownloadManager
-    @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var libraryStore: LibraryStateStore
+    @ObservedObject private var clock = PlaybackClock.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @Query private var favorites: [FavoriteSong]
 
     @State private var showLyrics = false
     @State private var showQueue = false
@@ -16,7 +16,7 @@ struct NowPlayingView: View {
     private var song: Song? { player.currentSong }
     private var isFavorite: Bool {
         guard let uid = song?.uid else { return false }
-        return favorites.contains(where: { $0.uid == uid })
+        return libraryStore.isFavorite(uid)
     }
 
     var body: some View {
@@ -212,8 +212,8 @@ struct NowPlayingView: View {
 
             // Apple Music elastic scrubber
             AppleMusicScrubber(
-                currentTime: player.currentTime,
-                duration: player.duration,
+                currentTime: clock.currentTime,
+                duration: clock.duration,
                 isBuffering: player.isBuffering,
                 onSeek: { player.seek(to: $0) }
             )
@@ -232,8 +232,8 @@ struct NowPlayingView: View {
     private var compactControls: some View {
         VStack(spacing: 12) {
             AppleMusicScrubber(
-                currentTime: player.currentTime,
-                duration: player.duration,
+                currentTime: clock.currentTime,
+                duration: clock.duration,
                 isBuffering: player.isBuffering,
                 onSeek: { player.seek(to: $0) }
             )
@@ -381,7 +381,7 @@ struct NowPlayingView: View {
                 }
 
                 Section("待播清单（\(player.queue.count)）") {
-                    ForEach(player.queue) { s in
+                    ForEach(player.queue, id: \.uid) { s in
                         SongRowView(song: s, isActive: s.uid == player.currentSong?.uid) {
                             player.play(song: s)
                             showQueue = false
@@ -424,13 +424,6 @@ struct NowPlayingView: View {
     private func toggleFavorite() {
         guard let song else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        let uid = song.uid
-        let desc = FetchDescriptor<FavoriteSong>(predicate: #Predicate { $0.uid == uid })
-        if let existing = try? modelContext.fetch(desc).first {
-            modelContext.delete(existing)
-        } else {
-            modelContext.insert(FavoriteSong(song: song))
-        }
-        try? modelContext.save()
+        libraryStore.toggleFavorite(song)
     }
 }

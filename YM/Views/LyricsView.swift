@@ -7,6 +7,7 @@ import SwiftUI
 /// - Instant in-memory bilingual mode toggle (双语 / 原文 / 译文) whenever translations exist.
 struct LyricsView: View {
     @EnvironmentObject private var player: AudioPlayerService
+    @ObservedObject private var clock = PlaybackClock.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var userScrolling = false
     @State private var showTimingAdjust = false
@@ -49,8 +50,8 @@ struct LyricsView: View {
                                     baseFontSize: baseFontSize,
                                     userScrolling: userScrolling,
                                     isActuallyPlaying: player.isActuallyPlaying,
-                                    anchorTime: player.syncAnchorTime,
-                                    anchorDate: player.syncAnchorDate,
+                                    anchorTime: clock.syncAnchorTime,
+                                    anchorDate: clock.syncAnchorDate,
                                     lyricOffset: player.lyricTimeOffset
                                 )
                                 .id(line.id)
