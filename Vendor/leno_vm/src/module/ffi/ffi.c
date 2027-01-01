@@ -3495,6 +3495,10 @@ static void free_executable_memory(void* ptr, size_t size) {
 #define CALLBACK_TRAMPOLINE_SIZE 512
 
 static void* alloc_executable_memory(size_t size) {
+#ifdef LENO_IOS_STATIC_FFI
+    (void)size;
+    return NULL;
+#else
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #if defined(__APPLE__) && defined(MAP_JIT)
     flags |= MAP_JIT;
@@ -3502,6 +3506,7 @@ static void* alloc_executable_memory(size_t size) {
     void* ptr = mmap(NULL, size, PROT_EXEC | PROT_READ | PROT_WRITE,
                      flags, -1, 0);
     return (ptr == MAP_FAILED) ? NULL : ptr;
+#endif
 }
 
 static void free_executable_memory(void* ptr, size_t size) {
@@ -3529,7 +3534,7 @@ static void* create_callback_trampoline(int cb_id, FFIType ret_type) {
     uint8_t* code = (uint8_t*)alloc_executable_memory(CALLBACK_TRAMPOLINE_SIZE);
     if (!code) return NULL;
 
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__)) && !defined(LENO_IOS_STATIC_FFI)
     pthread_jit_write_protect_np(0);
 #endif
 
@@ -3824,7 +3829,7 @@ static void* create_callback_trampoline(int cb_id, FFIType ret_type) {
     code[pos++] = 0xC3;
 #endif
 
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__)) && !defined(LENO_IOS_STATIC_FFI)
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(code, (size_t)pos);
 #elif defined(__arm64__) || defined(__aarch64__)
