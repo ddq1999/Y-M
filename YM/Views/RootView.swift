@@ -3,6 +3,7 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject private var player: AudioPlayerService
     @EnvironmentObject private var downloads: DownloadManager
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var selectedTab: Tab = .home
 
     enum Tab: Hashable {
@@ -47,7 +48,7 @@ struct RootView: View {
                 }
                 MiniPlayerBar()
             }
-            .padding(.bottom, 58)
+            .padding(.bottom, sizeClass == .regular ? 18 : 58)
             .animation(.spring(response: 0.35, dampingFraction: 0.85), value: player.currentSong != nil)
         }
         .sheet(isPresented: $player.isNowPlayingPresented) {

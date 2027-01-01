@@ -6,6 +6,7 @@ struct SettingsView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @State private var diagText: String = ""
     @State private var isTestingDiag = false
+    @State private var cacheSizeRefresh = 0
 
     var body: some View {
         NavigationStack {
@@ -89,6 +90,15 @@ struct SettingsView: View {
 
                 Section("存储空间") {
                     LabeledContent("离线音频占用", value: ByteCountFormatter.string(fromByteCount: downloads.totalCacheBytes(), countStyle: .file))
+                    LabeledContent("流媒体播放缓存", value: ByteCountFormatter.string(fromByteCount: StreamCacheManager.shared.totalCacheBytes(), countStyle: .file))
+                        .id(cacheSizeRefresh)
+                    Button(role: .destructive) {
+                        StreamCacheManager.shared.clearCache()
+                        cacheSizeRefresh += 1
+                        downloads.toastMessage = "已清理流媒体缓存"
+                    } label: {
+                        Label("清理播放缓存", systemImage: "trash")
+                    }
                 }
 
                 Section("网络与音源诊断") {

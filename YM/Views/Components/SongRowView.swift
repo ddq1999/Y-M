@@ -8,6 +8,7 @@ struct SongRowView: View {
     var onTap: () -> Void
 
     @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var player: AudioPlayerService
     @EnvironmentObject private var downloads: DownloadManager
     @Query private var favorites: [FavoriteSong]
     @Query private var playlists: [UserPlaylist]
@@ -91,6 +92,17 @@ struct SongRowView: View {
                         .controlSize(.small)
                 } else {
                     Menu {
+                        Button {
+                            player.playNextInsert(song)
+                        } label: {
+                            Label("下一首播放", systemImage: "text.insert")
+                        }
+                        Button {
+                            player.appendToQueue(song)
+                        } label: {
+                            Label("加入待播清单", systemImage: "text.append")
+                        }
+                        Divider()
                         Button {
                             toggleFavorite()
                         } label: {

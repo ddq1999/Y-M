@@ -13,6 +13,8 @@ final class AudioPlayerService: ObservableObject {
     @Published var queue: [Song] = []
     @Published var currentIndex: Int = 0
     @Published var isPlaying = false
+    /// True only when AVPlayer is actively rendering audio (not paused and not stalling/buffering).
+    @Published var isActuallyPlaying = false
     @Published var isBuffering = false
     @Published var currentTime: TimeInterval = 0
     /// Anchor used by 60/120fps TimelineView inside WordSyncedText without triggering whole-view diffs.
@@ -26,35 +28,36 @@ final class AudioPlayerService: ObservableObject {
     @Published var artworkImage: UIImage?
     @Published var palette: [Color] = ArtworkColorExtractor.defaultPalette
     @Published var errorBanner: String?
+    @Published var infoBanner: String?
     @Published var isNowPlayingPresented = false
-    @Published var lyricMode: LyricMode = .both {
-        didSet {
-            if let song = currentSong {
-                Task { await loadLyrics(for: song) }
-            }
-        }
-    }
+    @Published var lyricMode: LyricMode = .both
 
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
     private var modelContext: ModelContext?
     private var cachedArtworkURL: String = ""
+    private var playTask: Task<Void, Never>?
     private var isSeeking = false
     private var seekGeneration = 0
     private var isPlayingLocalFile = false
+    private var attemptedFallbackUID: String?
 
     private init() {
         configureAudioSession()
         configureRemoteCommands()
+        configureSessionNotifications()
     }
 
     func attachModelContext(_ context: ModelContext) {
         self.modelContext = context
     }
 
-    // MARK: - Audio Session & Remote Commands
+    // MARK: - Audio Session, Interruptions & Remote Commands
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
@@ -63,6 +66,49 @@ final class AudioPlayerService: ObservableObject {
             try session.setActive(true)
         } catch {
             print("[YM] AudioSession error: \(error)")
+        }
+    }
+
+    private func configureSessionNotifications() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let info = note.userInfo,
+                  let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+            let optionsVal = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsVal)
+            Task { @MainActor in
+                guard let self else { return }
+                switch type {
+                case .began:
+                    self.isPlaying = false
+                    self.isActuallyPlaying = false
+                    self.updateNowPlayingInfo()
+                case .ended:
+                    if options.contains(.shouldResume) {
+                        self.resume()
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let info = note.userInfo,
+                  let reasonVal = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal),
+                  reason == .oldDeviceUnavailable else { return }
+            Task { @MainActor in
+                self?.pause()
+            }
         }
     }
 
@@ -108,20 +154,33 @@ final class AudioPlayerService: ObservableObject {
             currentIndex = queue.count - 1
         }
 
+        playTask?.cancel()
+        StreamCacheManager.shared.cancelPreCache(exceptUID: song.uid)
+        attemptedFallbackUID = nil
+        isSeeking = false
+        seekGeneration += 1
+
         currentSong = song
         currentTime = 0
+        syncAnchorTime = 0
+        syncAnchorDate = Date()
         duration = 0
         lyrics = []
         activeLyricIndex = nil
         errorBanner = nil
+        infoBanner = nil
         isBuffering = true
+        isPlaying = true
+        isActuallyPlaying = false
         recordHistory(song)
 
-        Task {
-            await loadArtworkAndPalette(for: song)
-            async let lyricTask: Void = loadLyrics(for: song)
-            await startPlayback(for: song)
-            _ = await lyricTask
+        // Launch audio playback, artwork, and lyrics IN PARALLEL so audio starts immediately.
+        playTask = Task { [weak self] in
+            guard let self else { return }
+            async let audioTask: Void = self.startPlayback(for: song, allowFallback: true)
+            async let artTask: Void = self.loadArtworkAndPalette(for: song)
+            async let lyricTask: Void = self.loadLyrics(for: song)
+            _ = await (audioTask, artTask, lyricTask)
         }
     }
 
@@ -131,21 +190,26 @@ final class AudioPlayerService: ObservableObject {
 
     func pause() {
         player?.pause()
-        syncAnchorTime = currentTime
+        let nowSec = livePlayerSeconds() ?? currentTime
+        currentTime = nowSec
+        syncAnchorTime = nowSec
         syncAnchorDate = Date()
         isPlaying = false
+        isActuallyPlaying = false
         updateNowPlayingInfo()
     }
 
     func resume() {
-        guard player != nil else {
+        guard let player else {
             if let song = currentSong { play(song: song) }
             return
         }
-        syncAnchorTime = currentTime
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let nowSec = livePlayerSeconds() ?? currentTime
+        syncAnchorTime = nowSec
         syncAnchorDate = Date()
-        player?.play()
         isPlaying = true
+        player.playImmediately(atRate: 1.0)
         updateNowPlayingInfo()
     }
 
@@ -159,13 +223,26 @@ final class AudioPlayerService: ObservableObject {
         updateNowPlayingInfo()
 
         guard let player else { return }
+
+        // If we started on a remote HTTP stream, check if background pre-cache has now finished!
+        // Switching to the cached local file makes seeking instant (0ms network wait).
+        if !isPlayingLocalFile,
+           let song = currentSong,
+           let cachedURL = StreamCacheManager.shared.cachedFileURL(for: song) {
+            hotSwapToLocalFile(cachedURL, seekTo: clamped, resumePlayback: isPlaying)
+            return
+        }
+
         seekGeneration += 1
         let gen = seekGeneration
         isSeeking = true
+        if !isPlayingLocalFile {
+            isBuffering = true
+            isActuallyPlaying = false
+        }
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
-        // Exact seeking on local files; small tolerance on HTTP streams avoids multi-second decode stalls.
-        let tol: CMTime = isPlayingLocalFile ? .zero : CMTime(seconds: 0.5, preferredTimescale: 600)
-        let wasPlaying = isPlaying
+        let tol: CMTime = isPlayingLocalFile ? .zero : CMTime(seconds: 0.3, preferredTimescale: 600)
+        let shouldResume = isPlaying
 
         player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
             Task { @MainActor in
@@ -179,8 +256,9 @@ final class AudioPlayerService: ObservableObject {
                         self.syncAnchorDate = Date()
                         self.updateActiveLyric(at: actual)
                     }
-                    if wasPlaying {
-                        player.play()
+                    if shouldResume {
+                        // Start rendering audio right away instead of waiting seconds to refill full buffer.
+                        player.playImmediately(atRate: 1.0)
                     }
                     self.updateNowPlayingInfo()
                 }
@@ -230,6 +308,42 @@ final class AudioPlayerService: ObservableObject {
         }
     }
 
+    func cycleLyricMode() {
+        switch lyricMode {
+        case .both: lyricMode = .orig
+        case .orig: lyricMode = .trans
+        case .trans: lyricMode = .both
+        }
+    }
+
+    // MARK: - Queue Manipulation
+
+    func playNextInsert(_ song: Song) {
+        if let existing = queue.firstIndex(where: { $0.uid == song.uid }) {
+            if existing == currentIndex { return }
+            queue.remove(at: existing)
+            if existing < currentIndex { currentIndex -= 1 }
+        }
+        let insertIdx = min(currentIndex + 1, queue.count)
+        queue.insert(song, at: insertIdx)
+        DownloadManager.shared.toastMessage = "已设为下一首播放「\(song.name)」"
+    }
+
+    func appendToQueue(_ song: Song) {
+        if !queue.contains(where: { $0.uid == song.uid }) {
+            queue.append(song)
+        }
+        DownloadManager.shared.toastMessage = "已加入待播清单「\(song.name)」"
+    }
+
+    func moveQueue(from source: IndexSet, to destination: Int) {
+        let activeUID = currentSong?.uid
+        queue.move(fromOffsets: source, toOffset: destination)
+        if let activeUID, let idx = queue.firstIndex(where: { $0.uid == activeUID }) {
+            currentIndex = idx
+        }
+    }
+
     func removeFromQueue(at offsets: IndexSet) {
         queue.remove(atOffsets: offsets)
         if let cur = currentSong, let idx = queue.firstIndex(where: { $0.uid == cur.uid }) {
@@ -239,46 +353,194 @@ final class AudioPlayerService: ObservableObject {
         }
     }
 
-    // MARK: - Internal Loading
+    func clearUpcomingQueue() {
+        guard let cur = currentSong else {
+            queue.removeAll()
+            currentIndex = 0
+            return
+        }
+        queue = [cur]
+        currentIndex = 0
+    }
 
-    private func startPlayback(for song: Song) async {
+    // MARK: - Internal Loading & Smart Fallback
+
+    private func startPlayback(for song: Song, allowFallback: Bool) async {
         cleanupPlayerObservers()
 
-        // Prefer offline downloaded file if available
+        // 1. Offline downloaded file
         if let localURL = DownloadManager.shared.localAudioURL(for: song.uid) {
             isPlayingLocalFile = true
             let item = AVPlayerItem(url: localURL)
-            attachAndPlay(item: item, song: song)
+            attachAndPlay(item: item, song: song, allowFallback: false)
             return
         }
 
+        // 2. Previously cached stream file (instant start + instant seek)
+        if let cachedURL = StreamCacheManager.shared.cachedFileURL(for: song) {
+            isPlayingLocalFile = true
+            let item = AVPlayerItem(url: cachedURL)
+            attachAndPlay(item: item, song: song, allowFallback: allowFallback)
+            return
+        }
+
+        // 3. Remote stream + silent background full-track pre-cache
         isPlayingLocalFile = false
         guard let streamURL = await LenoSourceService.shared.resolveDirectURL(for: song) else {
-            if currentSong?.uid == song.uid {
+            guard currentSong?.uid == song.uid, !Task.isCancelled else { return }
+            if allowFallback {
+                await tryFallbackSource(for: song)
+            } else {
                 isBuffering = false
                 isPlaying = false
-                errorBanner = "未能获取播放直链（可尝试切换音源）"
+                isActuallyPlaying = false
+                errorBanner = "未能获取播放直链（可在搜索中切换音源）"
             }
             return
         }
 
-        // Guard against race if user tapped another song quickly
-        guard currentSong?.uid == song.uid else { return }
+        guard currentSong?.uid == song.uid, !Task.isCancelled else { return }
 
         let headers = await LenoSourceService.shared.headers(for: song.source)
+        guard currentSong?.uid == song.uid, !Task.isCancelled else { return }
+
+        StreamCacheManager.shared.startPreCache(song: song, streamURL: streamURL, headers: headers)
+
         let asset = AVURLAsset(url: streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
-        // Keep forward buffer lean so seeking over HTTP resumes almost immediately.
-        item.preferredForwardBufferDuration = 2.5
-        attachAndPlay(item: item, song: song)
+        item.preferredForwardBufferDuration = 1.5
+        attachAndPlay(item: item, song: song, allowFallback: allowFallback)
     }
 
-    private func attachAndPlay(item: AVPlayerItem, song: Song) {
+    private func hotSwapToLocalFile(_ localURL: URL, seekTo targetSec: TimeInterval, resumePlayback: Bool) {
+        guard let song = currentSong else { return }
+        cleanupPlayerObservers()
+        isPlayingLocalFile = true
+        let item = AVPlayerItem(url: localURL)
+        attachAndPlay(item: item, song: song, allowFallback: false, initialSeek: targetSec, autoStart: resumePlayback)
+    }
+
+    private func tryFallbackSource(for original: Song) async {
+        guard attemptedFallbackUID != original.uid else {
+            isBuffering = false
+            isPlaying = false
+            isActuallyPlaying = false
+            errorBanner = "未能获取播放直链（请尝试其他音源）"
+            return
+        }
+        attemptedFallbackUID = original.uid
+        infoBanner = "正在尝试其他音源…"
+
+        let altSources = LenoSourceService.shared.sources
+            .filter { $0.available && $0.id != original.source }
+            .map(\.id)
+        let keyword = "\(original.name) \(original.artist)"
+
+        for src in altSources {
+            guard currentSong?.uid == original.uid, !Task.isCancelled else { return }
+            let candidates = await LenoSourceService.shared.search(keyword: keyword, sourceIDs: [src], limitPerSource: 5)
+            guard let best = pickBestMatch(for: original, from: candidates) else { continue }
+            if let url = await LenoSourceService.shared.resolveDirectURL(for: best) {
+                guard currentSong?.uid == original.uid, !Task.isCancelled else { return }
+                let headers = await LenoSourceService.shared.headers(for: best.source)
+                StreamCacheManager.shared.startPreCache(song: original, streamURL: url, headers: headers)
+                let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                let item = AVPlayerItem(asset: asset)
+                item.preferredForwardBufferDuration = 1.5
+                infoBanner = "已自动切换至 \(best.sourceDisplayName) 播放"
+                attachAndPlay(item: item, song: original, allowFallback: false)
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(3.0))
+                    if self.infoBanner?.contains("已自动切换") == true { self.infoBanner = nil }
+                }
+                return
+            }
+        }
+
+        if currentSong?.uid == original.uid {
+            infoBanner = nil
+            isBuffering = false
+            isPlaying = false
+            isActuallyPlaying = false
+            errorBanner = "各音源均暂不可播此曲"
+        }
+    }
+
+    private func pickBestMatch(for target: Song, from list: [Song]) -> Song? {
+        let tName = normalizeTitle(target.name)
+        let tArtist = normalizeTitle(target.artist)
+        var best: (Song, Int)? = nil
+        for s in list {
+            let n = normalizeTitle(s.name)
+            let a = normalizeTitle(s.artist)
+            var score = 0
+            if n == tName { score += 50 }
+            else if n.contains(tName) || tName.contains(n) { score += 25 }
+            if !tArtist.isEmpty && (a.contains(tArtist) || tArtist.contains(a)) { score += 30 }
+            if s.isLossless { score += 5 }
+            if score >= 35, score > (best?.1 ?? -1) {
+                best = (s, score)
+            }
+        }
+        return best?.0
+    }
+
+    private func normalizeTitle(_ s: String) -> String {
+        s.lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "(", with: "")
+            .replacingOccurrences(of: ")", with: "")
+            .replacingOccurrences(of: "（", with: "")
+            .replacingOccurrences(of: "）", with: "")
+    }
+
+    private func attachAndPlay(
+        item: AVPlayerItem,
+        song: Song,
+        allowFallback: Bool,
+        initialSeek: TimeInterval? = nil,
+        autoStart: Bool = true
+    ) {
         if player == nil {
             player = AVPlayer(playerItem: item)
-            player?.automaticallyWaitsToMinimizeStalling = true
+            player?.automaticallyWaitsToMinimizeStalling = false
         } else {
             player?.replaceCurrentItem(with: item)
+        }
+
+        // Observe real hardware playback state (playing / waitingToPlay / paused)
+        timeControlObservation = player?.observe(\.timeControlStatus, options: [.new]) { [weak self] avPlayer, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let nowSec = avPlayer.currentTime().seconds
+                switch avPlayer.timeControlStatus {
+                case .playing:
+                    self.isBuffering = false
+                    self.isActuallyPlaying = true
+                    if nowSec.isFinite && nowSec >= 0 {
+                        self.currentTime = nowSec
+                        self.syncAnchorTime = nowSec
+                        self.syncAnchorDate = Date()
+                    }
+                    self.updateNowPlayingInfo()
+                case .waitingToPlayAtSpecifiedRate:
+                    self.isBuffering = true
+                    self.isActuallyPlaying = false
+                    if nowSec.isFinite && nowSec >= 0 {
+                        self.syncAnchorTime = nowSec
+                        self.syncAnchorDate = Date()
+                    }
+                case .paused:
+                    self.isActuallyPlaying = false
+                    self.isBuffering = false
+                    if nowSec.isFinite && nowSec >= 0 {
+                        self.syncAnchorTime = nowSec
+                        self.syncAnchorDate = Date()
+                    }
+                @unknown default:
+                    break
+                }
+            }
         }
 
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
@@ -286,14 +548,31 @@ final class AudioPlayerService: ObservableObject {
                 guard let self else { return }
                 switch observed.status {
                 case .readyToPlay:
-                    self.isBuffering = false
                     let dur = observed.duration.seconds
                     if dur.isFinite && dur > 0 { self.duration = dur }
-                    self.updateNowPlayingInfo()
+                    if let initialSeek, initialSeek > 0 {
+                        self.player?.seek(to: CMTime(seconds: initialSeek, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                            Task { @MainActor in
+                                self.currentTime = initialSeek
+                                self.syncAnchorTime = initialSeek
+                                self.syncAnchorDate = Date()
+                                self.updateActiveLyric(at: initialSeek)
+                                if autoStart { self.player?.playImmediately(atRate: 1.0) }
+                                self.updateNowPlayingInfo()
+                            }
+                        }
+                    } else {
+                        self.updateNowPlayingInfo()
+                    }
                 case .failed:
-                    self.isBuffering = false
-                    self.isPlaying = false
-                    self.errorBanner = "播放失败：\(observed.error?.localizedDescription ?? "格式或网络异常")"
+                    if allowFallback && self.currentSong?.uid == song.uid {
+                        await self.tryFallbackSource(for: song)
+                    } else {
+                        self.isBuffering = false
+                        self.isPlaying = false
+                        self.isActuallyPlaying = false
+                        self.errorBanner = "播放失败：\(observed.error?.localizedDescription ?? "格式或网络异常")"
+                    }
                 default:
                     break
                 }
@@ -301,19 +580,19 @@ final class AudioPlayerService: ObservableObject {
         }
 
         timeObserver = player?.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.2, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
             Task { @MainActor in
                 guard let self, !self.isSeeking else { return }
                 let sec = time.seconds
-                guard sec.isFinite else { return }
-                if abs(sec - self.currentTime) >= 0.08 {
+                guard sec.isFinite && sec >= 0 else { return }
+                if abs(sec - self.currentTime) >= 0.06 {
                     self.currentTime = sec
                     self.syncAnchorTime = sec
                     self.syncAnchorDate = Date()
                 }
-                if let dur = self.player?.currentItem?.duration.seconds, dur.isFinite && dur > 0, abs(dur - self.duration) > 0.5 {
+                if let dur = self.player?.currentItem?.duration.seconds, dur.isFinite && dur > 0, abs(dur - self.duration) > 0.4 {
                     self.duration = dur
                 }
                 self.updateActiveLyric(at: sec)
@@ -336,10 +615,14 @@ final class AudioPlayerService: ObservableObject {
             }
         }
 
-        player?.play()
-        syncAnchorTime = 0
-        syncAnchorDate = Date()
-        isPlaying = true
+        if initialSeek == nil && autoStart {
+            player?.playImmediately(atRate: 1.0)
+            syncAnchorTime = 0
+            syncAnchorDate = Date()
+            isPlaying = true
+        } else if !autoStart {
+            isPlaying = false
+        }
         updateNowPlayingInfo()
     }
 
@@ -354,6 +637,13 @@ final class AudioPlayerService: ObservableObject {
         }
         statusObservation?.invalidate()
         statusObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+    }
+
+    private func livePlayerSeconds() -> TimeInterval? {
+        guard let sec = player?.currentTime().seconds, sec.isFinite, sec >= 0 else { return nil }
+        return sec
     }
 
     private func loadLyrics(for song: Song) async {
@@ -365,7 +655,8 @@ final class AudioPlayerService: ObservableObject {
             }
             return
         }
-        let parsed = await LenoSourceService.shared.fetchLyrics(for: song, mode: lyricMode)
+        // Always fetch `.both` so switching Orig / Trans / Both is instantaneous in-memory!
+        let parsed = await LenoSourceService.shared.fetchLyrics(for: song, mode: .both)
         if currentSong?.uid == song.uid {
             lyrics = parsed
             updateActiveLyric(at: currentTime)
@@ -421,7 +712,7 @@ final class AudioPlayerService: ObservableObject {
             MPMediaItemPropertyArtist: song.artist,
             MPMediaItemPropertyAlbumTitle: song.album,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+            MPNowPlayingInfoPropertyPlaybackRate: isActuallyPlaying ? 1.0 : 0.0
         ]
         if duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration

@@ -103,15 +103,28 @@ final class LenoSourceService: ObservableObject {
     // MARK: - Search / Resolve / Lyric
 
     func search(keyword: String, sourceIDs: [String]? = nil, limitPerSource: Int = 25) async -> [Song] {
+        var collected: [Song] = []
+        await searchIncremental(keyword: keyword, sourceIDs: sourceIDs, limitPerSource: limitPerSource) { batch in
+            collected.append(contentsOf: batch)
+        }
+        return collected
+    }
+
+    /// Streams results source-by-source so the first results appear in ~0.4s instead of waiting for all 5 sources.
+    func searchIncremental(
+        keyword: String,
+        sourceIDs: [String]? = nil,
+        limitPerSource: Int = 25,
+        onBatch: @MainActor ([Song]) -> Void
+    ) async {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, isReady else { return [] }
+        guard !trimmed.isEmpty, isReady else { return }
 
         let targetSources = (sourceIDs?.isEmpty == false)
             ? sourceIDs!
             : sources.filter(\.available).map(\.id)
 
         let sourceNames = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0.name) })
-        var allSongs: [Song] = []
         var seen = Set<String>()
         var diags: [String] = []
 
@@ -125,12 +138,17 @@ final class LenoSourceService: ObservableObject {
                     cont.resume(returning: (Self.decodeStringMatrix(raw), d))
                 }
             }
+            guard !Task.isCancelled else { break }
             if !rows.isEmpty {
+                var batch: [Song] = []
                 for row in rows {
                     if let song = Song.from(row: row, fallbackSource: src), !seen.contains(song.uid) {
                         seen.insert(song.uid)
-                        allSongs.append(song)
+                        batch.append(song)
                     }
+                }
+                if !batch.isEmpty {
+                    onBatch(batch)
                 }
             } else if !diag.isEmpty {
                 diags.append("\(sourceNames[src] ?? src): \(diag)")
@@ -138,7 +156,6 @@ final class LenoSourceService: ObservableObject {
         }
         self.searchProgressText = ""
         self.lastSearchDiag = diags.joined(separator: "\n")
-        return allSongs
     }
 
     func runDiagnostic() async -> String {
