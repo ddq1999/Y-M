@@ -15,6 +15,9 @@ final class AudioPlayerService: ObservableObject {
     @Published var isPlaying = false
     @Published var isBuffering = false
     @Published var currentTime: TimeInterval = 0
+    /// Anchor used by 60/120fps TimelineView inside WordSyncedText without triggering whole-view diffs.
+    @Published var syncAnchorTime: TimeInterval = 0
+    @Published var syncAnchorDate: Date = Date()
     @Published var duration: TimeInterval = 0
     @Published var repeatMode: RepeatMode = .all
     @Published var isShuffle = false
@@ -125,6 +128,8 @@ final class AudioPlayerService: ObservableObject {
 
     func pause() {
         player?.pause()
+        syncAnchorTime = currentTime
+        syncAnchorDate = Date()
         isPlaying = false
         updateNowPlayingInfo()
     }
@@ -134,6 +139,8 @@ final class AudioPlayerService: ObservableObject {
             if let song = currentSong { play(song: song) }
             return
         }
+        syncAnchorTime = currentTime
+        syncAnchorDate = Date()
         player?.play()
         isPlaying = true
         updateNowPlayingInfo()
@@ -143,6 +150,8 @@ final class AudioPlayerService: ObservableObject {
         let clamped = max(0, min(time, duration > 0 ? duration : time))
         player?.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
         currentTime = clamped
+        syncAnchorTime = clamped
+        syncAnchorDate = Date()
         updateActiveLyric(at: clamped)
         updateNowPlayingInfo()
     }
@@ -256,15 +265,19 @@ final class AudioPlayerService: ObservableObject {
         }
 
         timeObserver = player?.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.05, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
             Task { @MainActor in
                 guard let self else { return }
                 let sec = time.seconds
                 guard sec.isFinite else { return }
-                self.currentTime = sec
-                if let dur = self.player?.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
+                if abs(sec - self.currentTime) >= 0.08 {
+                    self.currentTime = sec
+                    self.syncAnchorTime = sec
+                    self.syncAnchorDate = Date()
+                }
+                if let dur = self.player?.currentItem?.duration.seconds, dur.isFinite && dur > 0, abs(dur - self.duration) > 0.5 {
                     self.duration = dur
                 }
                 self.updateActiveLyric(at: sec)
@@ -288,6 +301,8 @@ final class AudioPlayerService: ObservableObject {
         }
 
         player?.play()
+        syncAnchorTime = 0
+        syncAnchorDate = Date()
         isPlaying = true
         updateNowPlayingInfo()
     }

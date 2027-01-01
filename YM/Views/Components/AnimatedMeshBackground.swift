@@ -28,7 +28,8 @@ struct AnimatedMeshBackground: View {
             ],
             smoothsColors: true
         )
-        .overlay(Color.black.opacity(0.18))
+        .overlay(Color.black.opacity(0.20))
+        .drawingGroup()
         .ignoresSafeArea()
         .onAppear {
             withAnimation(.easeInOut(duration: 9.0).repeatForever(autoreverses: true)) {

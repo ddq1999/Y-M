@@ -1,7 +1,11 @@
 import SwiftUI
 
-/// Apple Music-inspired depth-of-field synced lyrics view.
-/// Supports word-by-word `.lrcx` progress fill, bilingual translations, and tap-to-seek.
+/// 120Hz ProMotion Apple Music-style synced lyrics view.
+/// Performance guarantees:
+/// - Constant font size across active/inactive rows (uses GPU `scaleEffect` only — ZERO layout thrash/jump).
+/// - `VStack` instead of `LazyVStack` so all row heights are pre-measured for jitter-free scrolling.
+/// - Per-row `Equatable` isolation so only the newly active / previous rows animate when a line changes.
+/// - Word-by-word `.lrcx` sweep runs inside a single `TimelineView(.animation)` leaf on the active row only.
 struct LyricsView: View {
     @EnvironmentObject private var player: AudioPlayerService
     @State private var userScrolling = false
@@ -22,24 +26,34 @@ struct LyricsView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: 26) {
-                            Spacer().frame(height: 80)
+                        VStack(alignment: .leading, spacing: 26) {
+                            Spacer().frame(height: 90)
 
                             ForEach(Array(player.lyrics.enumerated()), id: \.element.id) { idx, line in
                                 let activeIdx = player.activeLyricIndex ?? -1
                                 let distance = abs(idx - activeIdx)
                                 let isActive = idx == activeIdx
 
-                                lyricRow(line: line, isActive: isActive, distance: distance)
-                                    .id(line.id)
-                                    .onTapGesture {
-                                        let gen = UIImpactFeedbackGenerator(style: .light)
-                                        gen.impactOccurred()
-                                        player.seek(to: line.time)
-                                    }
+                                LyricRowView(
+                                    line: line,
+                                    isActive: isActive,
+                                    distance: min(distance, 4),
+                                    showTranslation: player.lyricMode == .both,
+                                    userScrolling: userScrolling,
+                                    isPlaying: player.isPlaying,
+                                    anchorTime: player.syncAnchorTime,
+                                    anchorDate: player.syncAnchorDate
+                                )
+                                .id(line.id)
+                                .onTapGesture {
+                                    let gen = UIImpactFeedbackGenerator(style: .light)
+                                    gen.impactOccurred()
+                                    userScrolling = false
+                                    player.seek(to: line.time)
+                                }
                             }
 
-                            Spacer().frame(height: 220)
+                            Spacer().frame(height: 240)
                         }
                         .padding(.horizontal, 28)
                     }
@@ -47,8 +61,8 @@ struct LyricsView: View {
                         LinearGradient(
                             stops: [
                                 .init(color: .clear, location: 0.0),
-                                .init(color: .black, location: 0.10),
-                                .init(color: .black, location: 0.85),
+                                .init(color: .black, location: 0.09),
+                                .init(color: .black, location: 0.86),
                                 .init(color: .clear, location: 1.0)
                             ],
                             startPoint: .top,
@@ -56,87 +70,131 @@ struct LyricsView: View {
                         )
                     )
                     .simultaneousGesture(
-                        DragGesture().onChanged { _ in
-                            userScrolling = true
+                        DragGesture(minimumDistance: 6).onChanged { _ in
+                            if !userScrolling { userScrolling = true }
                             resumeScrollTask?.cancel()
                             resumeScrollTask = Task {
                                 try? await Task.sleep(for: .seconds(3.5))
-                                await MainActor.run { userScrolling = false }
+                                guard !Task.isCancelled else { return }
+                                await MainActor.run {
+                                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.5)) {
+                                        userScrolling = false
+                                    }
+                                }
                             }
                         }
                     )
                     .onChange(of: player.activeLyricIndex) { _, newIdx in
                         guard !userScrolling, let newIdx, player.lyrics.indices.contains(newIdx) else { return }
-                        withAnimation(.spring(response: 0.55, dampingFraction: 0.85)) {
-                            proxy.scrollTo(player.lyrics[newIdx].id, anchor: UnitPoint(x: 0.5, y: 0.34))
+                        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.62)) {
+                            proxy.scrollTo(player.lyrics[newIdx].id, anchor: UnitPoint(x: 0.5, y: 0.32))
                         }
                     }
                     .onAppear {
                         if let idx = player.activeLyricIndex, player.lyrics.indices.contains(idx) {
-                            proxy.scrollTo(player.lyrics[idx].id, anchor: UnitPoint(x: 0.5, y: 0.34))
+                            proxy.scrollTo(player.lyrics[idx].id, anchor: UnitPoint(x: 0.5, y: 0.32))
                         }
                     }
                 }
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func lyricRow(line: LyricLine, isActive: Bool, distance: Int) -> some View {
-        let blurAmount: CGFloat = userScrolling ? 0 : (isActive ? 0 : min(CGFloat(distance) * 0.9, 3.6))
+private struct LyricRowView: View, Equatable {
+    let line: LyricLine
+    let isActive: Bool
+    let distance: Int
+    let showTranslation: Bool
+    let userScrolling: Bool
+    let isPlaying: Bool
+    let anchorTime: TimeInterval
+    let anchorDate: Date
+
+    static func == (lhs: LyricRowView, rhs: LyricRowView) -> Bool {
+        // Inactive rows ignore anchorTime/anchorDate completely -> zero re-renders during playback!
+        if lhs.line.id != rhs.line.id ||
+            lhs.isActive != rhs.isActive ||
+            lhs.distance != rhs.distance ||
+            lhs.showTranslation != rhs.showTranslation ||
+            lhs.userScrolling != rhs.userScrolling {
+            return false
+        }
+        if lhs.isActive && lhs.line.hasWordTiming {
+            return lhs.isPlaying == rhs.isPlaying &&
+                lhs.anchorTime == rhs.anchorTime &&
+                lhs.anchorDate == rhs.anchorDate
+        }
+        return true
+    }
+
+    var body: some View {
         let opacity: Double = userScrolling
-            ? (isActive ? 1.0 : 0.65)
-            : (isActive ? 1.0 : max(0.24, 0.62 - Double(distance) * 0.12))
+            ? (isActive ? 1.0 : 0.62)
+            : (isActive ? 1.0 : max(0.22, 0.56 - Double(distance) * 0.11))
+        let blurRadius: CGFloat = userScrolling ? 0 : (isActive ? 0 : (distance == 1 ? 0.6 : (distance == 2 ? 1.2 : 1.8)))
+        let scale: CGFloat = isActive ? 1.04 : 0.94
 
         VStack(alignment: .leading, spacing: 6) {
             if isActive && line.hasWordTiming {
-                WordSyncedText(line: line, currentTime: player.currentTime)
-                    .font(.system(size: 30, weight: .heavy, design: .rounded))
+                WordSyncedText(
+                    line: line,
+                    isPlaying: isPlaying,
+                    anchorTime: anchorTime,
+                    anchorDate: anchorDate
+                )
+                .font(.system(size: 28, weight: .heavy, design: .rounded))
             } else {
                 Text(line.text)
-                    .font(.system(size: isActive ? 30 : 25, weight: .heavy, design: .rounded))
+                    .font(.system(size: 28, weight: .heavy, design: .rounded))
                     .foregroundStyle(.white.opacity(opacity))
             }
 
-            if player.lyricMode == .both, let trans = line.translation, !trans.isEmpty {
+            if showTranslation, let trans = line.translation, !trans.isEmpty {
                 Text(trans)
-                    .font(.system(size: isActive ? 18 : 16, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white.opacity(isActive ? 0.82 : opacity * 0.8))
+                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(isActive ? 0.80 : opacity * 0.78))
             }
         }
-        .scaleEffect(isActive ? 1.02 : 0.98, anchor: .leading)
-        .blur(radius: blurAmount)
-        .animation(.spring(response: 0.42, dampingFraction: 0.84), value: isActive)
+        .scaleEffect(scale, anchor: .leading)
+        .blur(radius: blurRadius)
+        .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.45), value: isActive)
+        .animation(.easeOut(duration: 0.28), value: userScrolling)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
 }
 
-/// Renders smooth word-by-word karaoke fill using `.lrcx` timings.
+/// Smooth 60/120fps word-by-word fill scoped strictly to the single active lyric row.
 private struct WordSyncedText: View {
     let line: LyricLine
-    let currentTime: TimeInterval
+    let isPlaying: Bool
+    let anchorTime: TimeInterval
+    let anchorDate: Date
 
     var body: some View {
-        // Compute character-weighted gradient stop across the line for silky wrapping support
-        let totalProgress = computeLineProgress()
-        Text(line.text)
-            .foregroundStyle(
-                LinearGradient(
-                    stops: [
-                        .init(color: .white, location: 0.0),
-                        .init(color: .white, location: max(0.0, totalProgress - 0.03)),
-                        .init(color: .white.opacity(0.40), location: min(1.0, totalProgress + 0.03)),
-                        .init(color: .white.opacity(0.40), location: 1.0)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
+        TimelineView(.animation(paused: !isPlaying)) { context in
+            let elapsed = isPlaying ? max(0, context.date.timeIntervalSince(anchorDate)) : 0
+            let now = anchorTime + elapsed
+            let progress = computeLineProgress(at: now)
+
+            Text(line.text)
+                .foregroundStyle(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white, location: 0.0),
+                            .init(color: .white, location: max(0.0, progress - 0.035)),
+                            .init(color: .white.opacity(0.38), location: min(1.0, progress + 0.035)),
+                            .init(color: .white.opacity(0.38), location: 1.0)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
                 )
-            )
-            .shadow(color: .white.opacity(0.28), radius: 8, y: 0)
+        }
     }
 
-    private func computeLineProgress() -> Double {
+    private func computeLineProgress(at currentTime: TimeInterval) -> Double {
         guard !line.words.isEmpty else { return 1.0 }
         let totalChars = max(1, line.words.reduce(0) { $0 + max(1, $1.text.count) })
         var elapsedChars: Double = 0
