@@ -87,8 +87,8 @@ struct SettingsView: View {
                         }
                     }
                     Stepper(
-                        String(format: "歌词提前偏移：%+.1f 秒", player.lyricTimeOffset),
-                        value: $player.lyricTimeOffset,
+                        String(format: "全局歌词补偿：%+.1f 秒", player.globalLyricOffset),
+                        value: $player.globalLyricOffset,
                         in: -2.0...2.0,
                         step: 0.1
                     )

@@ -26,13 +26,26 @@ final class AudioPlayerService: ObservableObject {
     @Published var infoBanner: String?
     @Published var isNowPlayingPresented = false
     @Published var lyricMode: LyricMode = .both
-    /// User-adjustable lyric timing offset in seconds (positive = lyrics appear earlier).
-    @Published var lyricTimeOffset: TimeInterval = UserDefaults.standard.object(forKey: "ym.lyricOffset") as? Double ?? 0.25 {
+    @Published private(set) var currentLyricSourceName: String = ""
+    @Published private(set) var isSwitchingLyric = false
+    /// Global default offset (e.g. for Bluetooth latency). Defaults to 0.0s for exact sync.
+    @Published var globalLyricOffset: TimeInterval = UserDefaults.standard.object(forKey: "ym.globalLyricOffset") as? Double ?? 0.0 {
         didSet {
-            UserDefaults.standard.set(lyricTimeOffset, forKey: "ym.lyricOffset")
+            UserDefaults.standard.set(globalLyricOffset, forKey: "ym.globalLyricOffset")
             updateActiveLyric(at: clock.currentTime)
         }
     }
+    /// Per-song timing offset in seconds (saved individually per song UID so nudging one song never shifts others).
+    @Published var songLyricOffset: TimeInterval = 0.0 {
+        didSet {
+            if let uid = currentSong?.uid {
+                savePerSongOffset(songLyricOffset, for: uid)
+            }
+            updateActiveLyric(at: clock.currentTime)
+        }
+    }
+    /// Combined effective lyric offset (global + per-song).
+    var effectiveLyricOffset: TimeInterval { globalLyricOffset + songLyricOffset }
     @Published private(set) var audioSessionCategoryName: String = ""
 
     let clock = PlaybackClock.shared
@@ -194,6 +207,8 @@ final class AudioPlayerService: ObservableObject {
         seekGeneration += 1
 
         currentSong = song
+        songLyricOffset = loadPerSongOffset(for: song.uid)
+        currentLyricSourceName = song.sourceDisplayName
         clock.reset()
         lyrics = []
         activeLyricIndex = nil
@@ -472,6 +487,10 @@ final class AudioPlayerService: ObservableObject {
                 item.preferredForwardBufferDuration = 1.5
                 infoBanner = "已自动切换至 \(best.sourceDisplayName) 播放"
                 attachAndPlay(item: item, song: original, allowFallback: false)
+                // Keep lyrics in sync with the fallback audio master!
+                Task { [weak self] in
+                    await self?.loadLyrics(for: best, expectedUID: original.uid)
+                }
                 Task { @MainActor in
                     try? await Task.sleep(for: .seconds(3.0))
                     if self.infoBanner?.contains("已自动切换") == true { self.infoBanner = nil }
@@ -673,21 +692,81 @@ final class AudioPlayerService: ObservableObject {
         return sec
     }
 
-    private func loadLyrics(for song: Song) async {
-        // Offline lyric first
-        if let local = DownloadManager.shared.localLyricText(for: song.uid) {
-            if currentSong?.uid == song.uid {
+    private func loadLyrics(for song: Song, expectedUID: String? = nil) async {
+        let targetUID = expectedUID ?? song.uid
+        // Offline lyric first (only when loading the original song itself)
+        if expectedUID == nil, let local = DownloadManager.shared.localLyricText(for: song.uid) {
+            if currentSong?.uid == targetUID {
                 lyrics = LyricParser.parse(local)
+                currentLyricSourceName = song.sourceDisplayName
                 updateActiveLyric(at: clock.currentTime)
             }
             return
         }
         // Always fetch `.both` so switching Orig / Trans / Both is instantaneous in-memory!
         let parsed = await LenoSourceService.shared.fetchLyrics(for: song, mode: .both)
-        if currentSong?.uid == song.uid {
+        if currentSong?.uid == targetUID {
             lyrics = parsed
+            currentLyricSourceName = song.sourceDisplayName
             updateActiveLyric(at: clock.currentTime)
         }
+    }
+
+    /// Manually fetch and apply lyrics from another music source for the currently playing song.
+    func switchLyricSource(to sourceID: String) async {
+        guard let song = currentSong, !isSwitchingLyric else { return }
+        isSwitchingLyric = true
+        defer { isSwitchingLyric = false }
+
+        if sourceID == song.source {
+            await loadLyrics(for: song)
+            infoBanner = "已恢复 \(song.sourceDisplayName) 歌词"
+            clearInfoBannerLater()
+            return
+        }
+
+        let keyword = "\(song.name) \(song.artist)"
+        let candidates = await LenoSourceService.shared.search(keyword: keyword, sourceIDs: [sourceID], limitPerSource: 5)
+        guard currentSong?.uid == song.uid else { return }
+        let matched = pickBestMatch(for: song, from: candidates) ?? candidates.first
+        guard let best = matched else {
+            infoBanner = "未在所选音源找到匹配歌词"
+            clearInfoBannerLater()
+            return
+        }
+        let parsed = await LenoSourceService.shared.fetchLyrics(for: best, mode: .both)
+        guard currentSong?.uid == song.uid else { return }
+        if !parsed.isEmpty {
+            lyrics = parsed
+            currentLyricSourceName = best.sourceDisplayName
+            updateActiveLyric(at: clock.currentTime)
+            infoBanner = "已切换为 \(best.sourceDisplayName) 歌词"
+        } else {
+            infoBanner = "\(best.sourceDisplayName) 暂无此曲歌词"
+        }
+        clearInfoBannerLater()
+    }
+
+    private func clearInfoBannerLater() {
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.5))
+            self.infoBanner = nil
+        }
+    }
+
+    private func loadPerSongOffset(for uid: String) -> TimeInterval {
+        let dict = UserDefaults.standard.dictionary(forKey: "ym.perSongLyricOffset") as? [String: Double]
+        return dict?[uid] ?? 0.0
+    }
+
+    private func savePerSongOffset(_ value: TimeInterval, for uid: String) {
+        var dict = (UserDefaults.standard.dictionary(forKey: "ym.perSongLyricOffset") as? [String: Double]) ?? [:]
+        if abs(value) < 0.001 {
+            dict.removeValue(forKey: uid)
+        } else {
+            dict[uid] = value
+        }
+        UserDefaults.standard.set(dict, forKey: "ym.perSongLyricOffset")
     }
 
     private func loadArtworkAndPalette(for song: Song) async {
@@ -719,8 +798,8 @@ final class AudioPlayerService: ObservableObject {
             activeLyricIndex = nil
             return
         }
-        // Account for user offset + tiny visual lead (+0.12s) so the upcoming line arrives right on beat.
-        let effectiveTime = time + lyricTimeOffset + 0.12
+        // Tiny +0.04s visual lead for exact on-beat feel without jumping early.
+        let effectiveTime = time + effectiveLyricOffset + 0.04
         var found: Int? = nil
         for i in lyrics.indices {
             if lyrics[i].time <= effectiveTime {

@@ -7,6 +7,7 @@ import SwiftUI
 /// - Instant in-memory bilingual mode toggle (双语 / 原文 / 译文) whenever translations exist.
 struct LyricsView: View {
     @EnvironmentObject private var player: AudioPlayerService
+    @EnvironmentObject private var sourceService: LenoSourceService
     @ObservedObject private var clock = PlaybackClock.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var userScrolling = false
@@ -52,7 +53,7 @@ struct LyricsView: View {
                                     isActuallyPlaying: player.isActuallyPlaying,
                                     anchorTime: clock.syncAnchorTime,
                                     anchorDate: clock.syncAnchorDate,
-                                    lyricOffset: player.lyricTimeOffset
+                                    lyricOffset: player.effectiveLyricOffset
                                 )
                                 .id(line.id)
                                 .onTapGesture {
@@ -109,87 +110,116 @@ struct LyricsView: View {
                 }
             }
 
-            // Floating quick controls: timing offset nudge & bilingual toggle
-            if !player.lyrics.isEmpty {
-                HStack(spacing: 8) {
-                    if showTimingAdjust {
-                        HStack(spacing: 8) {
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                player.lyricTimeOffset = max(-2.0, (player.lyricTimeOffset - 0.1).roundedToTenth)
-                            } label: {
-                                Text("-0.1s")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
-                            }
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                player.lyricTimeOffset = 0.25
-                            } label: {
-                                Text(String(format: "%+.1fs", player.lyricTimeOffset))
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(.white.opacity(0.85))
-                            }
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                player.lyricTimeOffset = min(2.0, (player.lyricTimeOffset + 0.1).roundedToTenth)
-                            } label: {
-                                Text("+0.1s")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
-                            }
+            // Floating quick controls: per-song timing nudge, lyric source switcher, bilingual toggle
+            HStack(spacing: 8) {
+                if showTimingAdjust {
+                    HStack(spacing: 4) {
+                        nudgeBtn("-0.5s", delta: -0.5)
+                        nudgeBtn("-0.1s", delta: -0.1)
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            player.songLyricOffset = 0.0
+                        } label: {
+                            Text(String(format: "%+.1fs", player.songLyricOffset))
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 4)
                         }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                        nudgeBtn("+0.1s", delta: 0.1)
+                        nudgeBtn("+0.5s", delta: 0.5)
                     }
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
 
-                    Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            showTimingAdjust.toggle()
+                // Switch lyric source menu (helps when one platform's timing doesn't match the audio master)
+                Menu {
+                    ForEach(sourceService.sources.filter(\.available)) { src in
+                        Button {
+                            Task { await player.switchLyricSource(to: src.id) }
+                        } label: {
+                            Label(
+                                src.name + (player.currentLyricSourceName == src.name ? "（当前）" : ""),
+                                systemImage: player.currentLyricSourceName == src.name ? "checkmark.circle.fill" : "music.note"
+                            )
                         }
-                    } label: {
-                        Image(systemName: "timer")
+                    }
+                } label: {
+                    if player.isSwitchingLyric {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.7)
+                            .frame(width: 28, height: 28)
+                            .background(.ultraThinMaterial, in: Circle())
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white.opacity(0.92))
                             .frame(width: 28, height: 28)
                             .background(.ultraThinMaterial, in: Circle())
                             .overlay(Circle().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
                     }
-                    .buttonStyle(.plain)
-
-                    if hasAnyTranslation {
-                        Button {
-                            let gen = UIImpactFeedbackGenerator(style: .soft)
-                            gen.impactOccurred()
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                player.cycleLyricMode()
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "translate")
-                                    .font(.caption2.weight(.bold))
-                                Text(player.lyricMode.title)
-                                    .font(.caption2.weight(.bold))
-                            }
-                            .foregroundStyle(.white.opacity(0.92))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
-                        }
-                        .buttonStyle(.plain)
-                    }
                 }
-                .padding(.trailing, 20)
-                .padding(.bottom, 12)
+
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        showTimingAdjust.toggle()
+                    }
+                } label: {
+                    Image(systemName: "timer")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(abs(player.songLyricOffset) > 0.01 ? Color.accentColor : .white.opacity(0.92))
+                        .frame(width: 28, height: 28)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+                }
+                .buttonStyle(.plain)
+
+                if hasAnyTranslation {
+                    Button {
+                        let gen = UIImpactFeedbackGenerator(style: .soft)
+                        gen.impactOccurred()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            player.cycleLyricMode()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "translate")
+                                .font(.caption2.weight(.bold))
+                            Text(player.lyricMode.title)
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
+            .padding(.trailing, 20)
+            .padding(.bottom, 12)
         }
+    }
+
+    private func nudgeBtn(_ title: String, delta: Double) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            let next = (player.songLyricOffset + delta).roundedToTenth
+            player.songLyricOffset = min(max(next, -10.0), 10.0)
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .padding(.horizontal, 5)
+                .padding(.vertical, 4)
+        }
+        .buttonStyle(.plain)
     }
 }
 
