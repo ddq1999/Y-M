@@ -41,6 +41,8 @@ final class AudioPlayerService: ObservableObject {
     private var statusObservation: NSKeyValueObservation?
     private var modelContext: ModelContext?
     private var cachedArtworkURL: String = ""
+    private var isSeeking = false
+    private var seekGeneration = 0
 
     private init() {
         configureAudioSession()
@@ -147,13 +149,40 @@ final class AudioPlayerService: ObservableObject {
     }
 
     func seek(to time: TimeInterval) {
-        let clamped = max(0, min(time, duration > 0 ? duration : time))
-        player?.seek(to: CMTime(seconds: clamped, preferredTimescale: 600))
+        let maxTime = duration > 0 ? duration : max(time, 0)
+        let clamped = max(0, min(time, maxTime))
         currentTime = clamped
         syncAnchorTime = clamped
         syncAnchorDate = Date()
         updateActiveLyric(at: clamped)
         updateNowPlayingInfo()
+
+        guard let player else { return }
+        seekGeneration += 1
+        let gen = seekGeneration
+        isSeeking = true
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        let wasPlaying = isPlaying
+
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, self.seekGeneration == gen else { return }
+                self.isSeeking = false
+                if finished {
+                    let actual = player.currentTime().seconds
+                    if actual.isFinite && actual >= 0 {
+                        self.currentTime = actual
+                        self.syncAnchorTime = actual
+                        self.syncAnchorDate = Date()
+                        self.updateActiveLyric(at: actual)
+                    }
+                    if wasPlaying {
+                        player.play()
+                    }
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
     }
 
     func playNext() {
@@ -269,7 +298,7 @@ final class AudioPlayerService: ObservableObject {
             queue: .main
         ) { [weak self] time in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.isSeeking else { return }
                 let sec = time.seconds
                 guard sec.isFinite else { return }
                 if abs(sec - self.currentTime) >= 0.08 {

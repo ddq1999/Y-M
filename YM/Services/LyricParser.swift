@@ -1,20 +1,26 @@
 import Foundation
 
 /// Parses standard `.lrc` and LenoMusic word-by-word `.lrcx` lyrics.
-/// Supports:
-/// - `[mm:ss.xx]` / `[mm:ss.xxx]` timestamps (including multiple per line)
-/// - `<start_ms,dur_ms>` word-by-word tags (Kuwo lrcx style)
-/// - `<0,0>` or duplicate-timestamp bilingual translation merging
+/// Timestamp-first pairing prevents bilingual translation lines from shifting by ±1 row.
 enum LyricParser {
     private static let lineTimeRegex = try! NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#)
     private static let wordTagRegex = try! NSRegularExpression(pattern: #"<(\d+),(\d+)>"#)
+
+    private struct RawEntry {
+        let time: TimeInterval
+        let text: String
+        let words: [LyricWord]
+        let isZeroLead: Bool
+        let order: Int
+    }
 
     static func parse(_ raw: String) -> [LyricLine] {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
 
-        var parsed: [LyricLine] = []
+        var entries: [RawEntry] = []
+        var orderCounter = 0
 
         for rawLine in normalized.components(separatedBy: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -44,41 +50,76 @@ enum LyricParser {
             let content = nsLine.substring(from: contentStart).trimmingCharacters(in: .whitespaces)
             if content.isEmpty { continue }
 
-            // Check for `<0,0>` translation lead marker used in LenoMusic `.lrcx`
-            let isZeroLeadTrans = content.hasPrefix("<0,0>")
-            let (plainText, words) = extractWords(content: content, lineStart: timestamps[0])
+            let isZeroLead = content.hasPrefix("<0,0>")
+            let (plainText, words) = extractWords(content: content)
             let trimmedPlain = plainText.trimmingCharacters(in: .whitespaces)
             guard !trimmedPlain.isEmpty else { continue }
 
-            if isZeroLeadTrans, let lastIdx = parsed.indices.last {
-                if let existing = parsed[lastIdx].translation, !existing.isEmpty {
-                    parsed[lastIdx].translation = existing + " " + trimmedPlain
-                } else {
-                    parsed[lastIdx].translation = trimmedPlain
-                }
-                continue
-            }
-
             for t in timestamps {
-                // Merge identical-timestamp duplicate lines as translation (NetEase/QQ bilingual style)
-                if let existingIdx = parsed.lastIndex(where: { abs($0.time - t) < 0.05 }) {
-                    if parsed[existingIdx].text != trimmedPlain && (parsed[existingIdx].translation ?? "").isEmpty {
-                        parsed[existingIdx].translation = trimmedPlain
-                        continue
-                    }
-                }
-                let adjustedWords = words.map { w in
-                    LyricWord(text: w.text, start: w.start, end: w.end)
-                }
-                parsed.append(LyricLine(time: t, text: trimmedPlain, translation: nil, words: adjustedWords))
+                entries.append(RawEntry(
+                    time: t,
+                    text: trimmedPlain,
+                    words: isZeroLead ? [] : words,
+                    isZeroLead: isZeroLead,
+                    order: orderCounter
+                ))
+                orderCounter += 1
             }
         }
 
-        parsed.sort { $0.time < $1.time }
+        // Stable sort by timestamp, preserving original line order for identical timestamps.
+        entries.sort {
+            if abs($0.time - $1.time) > 0.001 { return $0.time < $1.time }
+            return $0.order < $1.order
+        }
+
+        // Group entries sharing the same timestamp (tolerance 0.12s) so bilingual
+        // original & translation ALWAYS pair with their own timestamp instead of shifting.
+        var parsed: [LyricLine] = []
+        var used = [Bool](repeating: false, count: entries.count)
+
+        for i in entries.indices where !used[i] {
+            var group: [RawEntry] = [entries[i]]
+            used[i] = true
+
+            var j = i + 1
+            while j < entries.count && entries[j].time - entries[i].time <= 0.12 {
+                if !used[j] {
+                    group.append(entries[j])
+                    used[j] = true
+                }
+                j += 1
+            }
+
+            if group.count == 1 {
+                let e = group[0]
+                parsed.append(LyricLine(time: e.time, text: e.text, translation: nil, words: e.words))
+            } else {
+                // Prefer the non-zero-lead entry with word timings as primary line;
+                // attach distinct secondary line(s) as translation.
+                let primaryIdx = group.firstIndex(where: { !$0.isZeroLead && !$0.words.isEmpty })
+                    ?? group.firstIndex(where: { !$0.isZeroLead })
+                    ?? 0
+                let primary = group[primaryIdx]
+                var transParts: [String] = []
+                for (idx, item) in group.enumerated() where idx != primaryIdx {
+                    if item.text != primary.text && !transParts.contains(item.text) {
+                        transParts.append(item.text)
+                    }
+                }
+                parsed.append(LyricLine(
+                    time: primary.time,
+                    text: primary.text,
+                    translation: transParts.isEmpty ? nil : transParts.joined(separator: " "),
+                    words: primary.words
+                ))
+            }
+        }
+
         return fixWordTimings(parsed)
     }
 
-    private static func extractWords(content: String, lineStart: TimeInterval) -> (String, [LyricWord]) {
+    private static func extractWords(content: String) -> (String, [LyricWord]) {
         let ns = content as NSString
         let matches = wordTagRegex.matches(in: content, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else {
@@ -122,7 +163,6 @@ enum LyricParser {
             let nextStart = (i + 1 < result.count) ? result[i + 1].time : (lineStart + 8.0)
             let lineDur = max(0.5, nextStart - lineStart)
 
-            // Detect whether word timestamps are relative to line start
             let firstStart = result[i].words.first!.start
             let isRelative = firstStart + 0.35 < lineStart && result[i].words.last!.start <= lineDur * 1.35 + 1.0
 

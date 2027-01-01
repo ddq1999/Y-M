@@ -194,13 +194,25 @@ struct NowPlayingView: View {
         return VStack(spacing: 6) {
             Slider(
                 value: Binding(
-                    get: { min(displayed, total) },
-                    set: { scrubValue = $0 }
+                    get: { min(max(0, displayed), total) },
+                    set: { newVal in
+                        scrubValue = min(max(0, newVal), total)
+                        if !isScrubbing {
+                            // Handles single-tap jumps where onEditingChanged may not wrap the set call
+                            player.seek(to: scrubValue)
+                        }
+                    }
                 ),
                 in: 0...total,
                 onEditingChanged: { editing in
-                    isScrubbing = editing
-                    if !editing { player.seek(to: scrubValue) }
+                    if editing {
+                        scrubValue = player.currentTime
+                        isScrubbing = true
+                    } else {
+                        let target = scrubValue
+                        isScrubbing = false
+                        player.seek(to: target)
+                    }
                 }
             )
             .tint(.white)
