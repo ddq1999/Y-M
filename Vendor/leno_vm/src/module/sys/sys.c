@@ -29,6 +29,16 @@
     #ifdef __linux__
         #include <sys/prctl.h>  // PR_SET_PDEATHSIG —— "父进程一死就杀我"（仅 Linux 有）
     #endif
+    #ifdef LENO_IOS_STATIC_FFI
+        #define system(cmd) (-1)
+        #define fork() ((pid_t)-1)
+        #define popen(cmd, mode) ((FILE*)NULL)
+        #define pclose(fp) (-1)
+        #define posix_openpt(f) (-1)
+        #define grantpt(fd) (-1)
+        #define unlockpt(fd) (-1)
+        #define ptsname(fd) ((const char*)NULL)
+    #endif
 #endif
 
 // 外部声明：main.c 中定义的命令行参数

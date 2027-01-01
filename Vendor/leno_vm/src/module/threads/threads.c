@@ -17,7 +17,7 @@ extern Value thread_join(ObjThread* thread);
 // 收结果但**不抛异常**（批量接口要在排空整批之后再统一抛第一个错误）
 extern int thread_reap_quiet(ObjThread* thread, Value* out, char* err, int err_cap);
 extern int thread_join_for(ObjThread* thread, int timeout_ms);   // TH9：带超时的等待
-extern ThreadState thread_get_state(ObjThread* thread);
+extern ThreadState leno_thread_get_state(ObjThread* thread);
 extern ObjChannel* channel_new(int capacity);
 extern void channel_close(ObjChannel* channel);
 extern int channel_send(ObjChannel* channel, Value value);
@@ -140,7 +140,7 @@ static Value threads_current_id(int argc, Value* args) {
 static Value thread_method_state(int argc, Value* args) {
     (void)argc;
     ObjThread* thread = (ObjThread*)val_as_obj(args[0]);
-    ThreadState state = thread_get_state(thread);
+    ThreadState state = leno_thread_get_state(thread);
     const char* state_str;
     switch (state) {
         case THREAD_RUNNING: state_str = "running"; break;

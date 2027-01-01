@@ -1472,7 +1472,7 @@ int thread_join_for(ObjThread* thread, int timeout_ms) {
     return 1;
 }
 
-ThreadState thread_get_state(ObjThread* thread) {
+ThreadState leno_thread_get_state(ObjThread* thread) {
     platform_mutex_lock(&thread->mutex);
     ThreadState state = thread->state;
     platform_mutex_unlock(&thread->mutex);
