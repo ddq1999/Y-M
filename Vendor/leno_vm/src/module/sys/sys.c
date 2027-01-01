@@ -18,6 +18,7 @@
     #include <pwd.h>
     #include <signal.h>
     #ifdef __APPLE__
+        #include <TargetConditionals.h>
         #include <sys/resource.h>   // 2026-10-19：_mem 的峰值（ru_maxrss）
     #endif     // kill / SIGKILL（_kill 收整个进程组）
     #include <errno.h>      // ESRCH（"整组都没了"也算收干净）；EWOULDBLOCK（_single_instance 判"已被占"）
@@ -251,7 +252,6 @@ static Value native_os(int argCount, Value* args) {
     #elif defined(__ANDROID__)
         return val_obj((Object*)str_copy("android", 7));
     #elif defined(__APPLE__)
-        #include "TargetConditionals.h"
         #if TARGET_OS_MAC
             return val_obj((Object*)str_copy("macos", 5));
         #else
