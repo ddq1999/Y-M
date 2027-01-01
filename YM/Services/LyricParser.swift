@@ -1,17 +1,24 @@
 import Foundation
 
-/// Parses standard `.lrc` and LenoMusic word-by-word `.lrcx` lyrics.
-/// Timestamp-first pairing prevents bilingual translation lines from shifting by ±1 row.
+/// Parses standard `.lrc` (NetEase/QQ/Kugou) and Kuwo word-by-word `.lrcx`.
+///
+/// Key protocol facts verified against real Kuwo `lrcx=1` responses:
+/// 1. `[kuwo:NNN]` is an **octal** scale header (e.g. `[kuwo:065]` -> decimal 53 -> a=5, b=3).
+/// 2. Word tags `<x,y>` can contain **negative** integers (e.g. `<1140,-1140>`).
+///    With `[kuwo:ab]`: `start_ms = |x + y| / (a * 2)`, `dur_ms = |x - y| / (b * 2)`.
+/// 3. Kuwo `<0,0>` translation lines sit **immediately after** their original line in file order,
+///    even though their `[mm:ss]` stamp equals the *NEXT* original line's timestamp!
+///    Therefore `<0,0>` lines attach to the immediately preceding non-`<0,0>` line.
+/// 4. Non-`<0,0>` bilingual LRCs (NetEase/QQ/Kugou) pair lines sharing the same timestamp (<= 0.12s).
 enum LyricParser {
     private static let lineTimeRegex = try! NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#)
-    private static let wordTagRegex = try! NSRegularExpression(pattern: #"<(\d+),(\d+)>"#)
+    private static let kuwoScaleRegex = try! NSRegularExpression(pattern: #"\[kuwo:([0-7]+)\]"#)
+    private static let wordTagRegex = try! NSRegularExpression(pattern: #"<(-?\d+),(-?\d+)>"#)
 
-    private struct RawEntry {
-        let time: TimeInterval
-        let text: String
-        let words: [LyricWord]
-        let isZeroLead: Bool
-        let order: Int
+    private struct KuwoScale {
+        let a: Double
+        let b: Double
+        let isActive: Bool
     }
 
     static func parse(_ raw: String) -> [LyricLine] {
@@ -19,8 +26,8 @@ enum LyricParser {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
 
-        var entries: [RawEntry] = []
-        var orderCounter = 0
+        let scale = detectKuwoScale(in: normalized)
+        var lines: [LyricLine] = []
 
         for rawLine in normalized.components(separatedBy: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -50,76 +57,76 @@ enum LyricParser {
             let content = nsLine.substring(from: contentStart).trimmingCharacters(in: .whitespaces)
             if content.isEmpty { continue }
 
-            let isZeroLead = content.hasPrefix("<0,0>")
-            let (plainText, words) = extractWords(content: content)
+            let isZeroLead = isZeroLeadLine(content)
+            let (plainText, words) = extractWords(content: content, scale: scale, skipWords: isZeroLead)
             let trimmedPlain = plainText.trimmingCharacters(in: .whitespaces)
             guard !trimmedPlain.isEmpty else { continue }
 
-            for t in timestamps {
-                entries.append(RawEntry(
-                    time: t,
-                    text: trimmedPlain,
-                    words: isZeroLead ? [] : words,
-                    isZeroLead: isZeroLead,
-                    order: orderCounter
-                ))
-                orderCounter += 1
-            }
-        }
-
-        // Stable sort by timestamp, preserving original line order for identical timestamps.
-        entries.sort {
-            if abs($0.time - $1.time) > 0.001 { return $0.time < $1.time }
-            return $0.order < $1.order
-        }
-
-        // Group entries sharing the same timestamp (tolerance 0.12s) so bilingual
-        // original & translation ALWAYS pair with their own timestamp instead of shifting.
-        var parsed: [LyricLine] = []
-        var used = [Bool](repeating: false, count: entries.count)
-
-        for i in entries.indices where !used[i] {
-            var group: [RawEntry] = [entries[i]]
-            used[i] = true
-
-            var j = i + 1
-            while j < entries.count && entries[j].time - entries[i].time <= 0.12 {
-                if !used[j] {
-                    group.append(entries[j])
-                    used[j] = true
-                }
-                j += 1
-            }
-
-            if group.count == 1 {
-                let e = group[0]
-                parsed.append(LyricLine(time: e.time, text: e.text, translation: nil, words: e.words))
-            } else {
-                // Prefer the non-zero-lead entry with word timings as primary line;
-                // attach distinct secondary line(s) as translation.
-                let primaryIdx = group.firstIndex(where: { !$0.isZeroLead && !$0.words.isEmpty })
-                    ?? group.firstIndex(where: { !$0.isZeroLead })
-                    ?? 0
-                let primary = group[primaryIdx]
-                var transParts: [String] = []
-                for (idx, item) in group.enumerated() where idx != primaryIdx {
-                    if item.text != primary.text && !transParts.contains(item.text) {
-                        transParts.append(item.text)
+            // Rule 3: Kuwo `<0,0>` translation line attaches to the IMMEDIATELY preceding original line.
+            if isZeroLead {
+                if let lastIdx = lines.indices.last {
+                    if let existing = lines[lastIdx].translation, !existing.isEmpty {
+                        if existing != trimmedPlain {
+                            lines[lastIdx].translation = existing + " " + trimmedPlain
+                        }
+                    } else {
+                        lines[lastIdx].translation = trimmedPlain
                     }
                 }
-                parsed.append(LyricLine(
-                    time: primary.time,
-                    text: primary.text,
-                    translation: transParts.isEmpty ? nil : transParts.joined(separator: " "),
-                    words: primary.words
+                continue
+            }
+
+            for t in timestamps {
+                // Rule 4: Standard bilingual LRC — merge identical-timestamp duplicate lines as translation.
+                if !scale.isActive,
+                   let existingIdx = lines.lastIndex(where: { abs($0.time - t) <= 0.12 }) {
+                    if lines[existingIdx].text != trimmedPlain && (lines[existingIdx].translation ?? "").isEmpty {
+                        lines[existingIdx].translation = trimmedPlain
+                        continue
+                    }
+                }
+                lines.append(LyricLine(
+                    time: t,
+                    text: trimmedPlain,
+                    translation: nil,
+                    words: words
                 ))
             }
         }
 
-        return fixWordTimings(parsed)
+        lines.sort { $0.time < $1.time }
+        return fixWordTimings(lines)
     }
 
-    private static func extractWords(content: String) -> (String, [LyricWord]) {
+    /// Detects Kuwo `[kuwo:NNN]` octal scale header.
+    /// Matches LenoMusic `parsing.leno` & `test_lrc_parse.leno` (`[kuwo:110]` octal = 72 -> a=7, b=2).
+    private static func detectKuwoScale(in text: String) -> KuwoScale {
+        let ns = text as NSString
+        guard let m = kuwoScaleRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else {
+            return KuwoScale(a: 1, b: 1, isActive: false)
+        }
+        let octStr = ns.substring(with: m.range(at: 1))
+        let decVal = Int(octStr, radix: 8) ?? 0
+        guard decVal > 0 else {
+            return KuwoScale(a: 1, b: 1, isActive: true)
+        }
+        let a = Double(max(1, decVal / 10))
+        let b = Double(max(1, decVal % 10))
+        return KuwoScale(a: a, b: b, isActive: true)
+    }
+
+    /// Returns true if the line's first tag has start coordinate `0` (Kuwo translation/spacer marker).
+    private static func isZeroLeadLine(_ content: String) -> Bool {
+        let ns = content as NSString
+        guard let first = wordTagRegex.firstMatch(in: content, range: NSRange(location: 0, length: ns.length)),
+              first.range.location == 0 else {
+            return false
+        }
+        let x = Int(ns.substring(with: first.range(at: 1))) ?? -1
+        return x == 0
+    }
+
+    private static func extractWords(content: String, scale: KuwoScale, skipWords: Bool) -> (String, [LyricWord]) {
         let ns = content as NSString
         let matches = wordTagRegex.matches(in: content, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else {
@@ -131,19 +138,31 @@ enum LyricParser {
 
         for i in 0..<matches.count {
             let m = matches[i]
-            let startMs = TimeInterval(ns.substring(with: m.range(at: 1))) ?? 0
-            let durMs = TimeInterval(ns.substring(with: m.range(at: 2))) ?? 0
+            let x = Double(ns.substring(with: m.range(at: 1))) ?? 0
+            let y = Double(ns.substring(with: m.range(at: 2))) ?? 0
             let textStart = m.range.location + m.range.length
             let textEnd = (i + 1 < matches.count) ? matches[i + 1].range.location : ns.length
             if textEnd <= textStart { continue }
             let token = ns.substring(with: NSRange(location: textStart, length: textEnd - textStart))
             plain += token
 
-            let startSec = startMs / 1000.0
-            let endSec = (durMs > 0) ? (startMs + durMs) / 1000.0 : startSec
-            words.append(LyricWord(text: token, start: startSec, end: endSec))
+            if !skipWords {
+                let startMs: Double
+                let durMs: Double
+                if scale.isActive {
+                    startMs = abs(x + y) / (scale.a * 2.0)
+                    durMs = abs(x - y) / (scale.b * 2.0)
+                } else {
+                    startMs = max(0, x)
+                    durMs = max(0, y)
+                }
+                let startSec = startMs / 1000.0
+                let endSec = durMs > 0 ? (startMs + durMs) / 1000.0 : startSec
+                words.append(LyricWord(text: token, start: startSec, end: endSec))
+            }
         }
 
+        // Strip any malformed leftover tags if plain stayed empty
         if plain.isEmpty {
             plain = wordTagRegex.stringByReplacingMatches(
                 in: content,
@@ -154,7 +173,7 @@ enum LyricParser {
         return (plain, words)
     }
 
-    /// Normalizes relative vs absolute word timestamps (mirrors LenoMusic `lrc_fix_words`).
+    /// Normalizes relative vs absolute word timestamps and clamps monotonicity.
     private static func fixWordTimings(_ lines: [LyricLine]) -> [LyricLine] {
         var result = lines
         for i in result.indices {
@@ -164,14 +183,14 @@ enum LyricParser {
             let lineDur = max(0.5, nextStart - lineStart)
 
             let firstStart = result[i].words.first!.start
-            let isRelative = firstStart + 0.35 < lineStart && result[i].words.last!.start <= lineDur * 1.35 + 1.0
+            let isRelative = firstStart + 0.35 < lineStart && result[i].words.last!.start <= lineDur * 1.45 + 1.5
 
             var fixed: [LyricWord] = []
-            var prevEnd = lineStart
+            var prevStart = lineStart
             for j in result[i].words.indices {
                 let w = result[i].words[j]
                 let rawStart = isRelative ? (lineStart + w.start) : w.start
-                let start = max(prevEnd, rawStart)
+                let start = max(prevStart, rawStart)
                 let rawEnd = isRelative ? (lineStart + w.end) : w.end
                 let fallbackEnd: TimeInterval
                 if j + 1 < result[i].words.count {
@@ -182,7 +201,7 @@ enum LyricParser {
                 }
                 let end = (rawEnd > start + 0.01) ? rawEnd : fallbackEnd
                 fixed.append(LyricWord(text: w.text, start: start, end: max(start + 0.04, end)))
-                prevEnd = start
+                prevStart = start
             }
             result[i].words = fixed
         }

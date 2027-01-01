@@ -43,6 +43,7 @@ final class AudioPlayerService: ObservableObject {
     private var cachedArtworkURL: String = ""
     private var isSeeking = false
     private var seekGeneration = 0
+    private var isPlayingLocalFile = false
 
     private init() {
         configureAudioSession()
@@ -162,9 +163,11 @@ final class AudioPlayerService: ObservableObject {
         let gen = seekGeneration
         isSeeking = true
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        // Exact seeking on local files; small tolerance on HTTP streams avoids multi-second decode stalls.
+        let tol: CMTime = isPlayingLocalFile ? .zero : CMTime(seconds: 0.5, preferredTimescale: 600)
         let wasPlaying = isPlaying
 
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+        player.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
             Task { @MainActor in
                 guard let self, self.seekGeneration == gen else { return }
                 self.isSeeking = false
@@ -243,11 +246,13 @@ final class AudioPlayerService: ObservableObject {
 
         // Prefer offline downloaded file if available
         if let localURL = DownloadManager.shared.localAudioURL(for: song.uid) {
+            isPlayingLocalFile = true
             let item = AVPlayerItem(url: localURL)
             attachAndPlay(item: item, song: song)
             return
         }
 
+        isPlayingLocalFile = false
         guard let streamURL = await LenoSourceService.shared.resolveDirectURL(for: song) else {
             if currentSong?.uid == song.uid {
                 isBuffering = false
@@ -263,6 +268,8 @@ final class AudioPlayerService: ObservableObject {
         let headers = await LenoSourceService.shared.headers(for: song.source)
         let asset = AVURLAsset(url: streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
+        // Keep forward buffer lean so seeking over HTTP resumes almost immediately.
+        item.preferredForwardBufferDuration = 2.5
         attachAndPlay(item: item, song: song)
     }
 
