@@ -8,7 +8,6 @@ import SwiftUI
 struct LyricsView: View {
     @EnvironmentObject private var player: AudioPlayerService
     @EnvironmentObject private var sourceService: LenoSourceService
-    @ObservedObject private var clock = PlaybackClock.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var userScrolling = false
     @State private var showTimingAdjust = false
@@ -51,10 +50,9 @@ struct LyricsView: View {
                                     baseFontSize: baseFontSize,
                                     userScrolling: userScrolling,
                                     isActuallyPlaying: player.isActuallyPlaying,
-                                    anchorTime: clock.syncAnchorTime,
-                                    anchorDate: clock.syncAnchorDate,
-                                    lyricOffset: player.effectiveLyricOffset
+                                    lyricOffset: player.effectiveLyricOffset - player.hardwareOutputLatency
                                 )
+                                .equatable()
                                 .id(line.id)
                                 .onTapGesture {
                                     let gen = UIImpactFeedbackGenerator(style: .light)
@@ -231,8 +229,6 @@ private struct LyricRowView: View, Equatable {
     let baseFontSize: CGFloat
     let userScrolling: Bool
     let isActuallyPlaying: Bool
-    let anchorTime: TimeInterval
-    let anchorDate: Date
     let lyricOffset: TimeInterval
 
     static func == (lhs: LyricRowView, rhs: LyricRowView) -> Bool {
@@ -246,8 +242,6 @@ private struct LyricRowView: View, Equatable {
         }
         if lhs.isActive && lhs.line.hasWordTiming && lhs.lyricMode != .trans {
             return lhs.isActuallyPlaying == rhs.isActuallyPlaying &&
-                lhs.anchorTime == rhs.anchorTime &&
-                lhs.anchorDate == rhs.anchorDate &&
                 lhs.lyricOffset == rhs.lyricOffset
         }
         return true
@@ -275,8 +269,6 @@ private struct LyricRowView: View, Equatable {
                         line: line,
                         fontSize: baseFontSize,
                         isActuallyPlaying: isActuallyPlaying,
-                        anchorTime: anchorTime,
-                        anchorDate: anchorDate,
                         lyricOffset: lyricOffset
                     )
                 } else {
@@ -310,14 +302,14 @@ private struct WordSyncedText: View {
     let line: LyricLine
     let fontSize: CGFloat
     let isActuallyPlaying: Bool
-    let anchorTime: TimeInterval
-    let anchorDate: Date
     let lyricOffset: TimeInterval
+
+    @ObservedObject private var clock = PlaybackClock.shared
 
     var body: some View {
         TimelineView(.animation(paused: !isActuallyPlaying)) { context in
-            let elapsed = isActuallyPlaying ? max(0, context.date.timeIntervalSince(anchorDate)) : 0
-            let now = anchorTime + elapsed + lyricOffset
+            let elapsed = isActuallyPlaying ? max(0, context.date.timeIntervalSince(clock.syncAnchorDate)) : 0
+            let now = max(0, clock.syncAnchorTime + elapsed + lyricOffset)
 
             Text(buildAttributedLine(at: now))
                 .font(.system(size: fontSize, weight: .heavy, design: .rounded))

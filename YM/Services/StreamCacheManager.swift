@@ -20,11 +20,16 @@ final class StreamCacheManager: ObservableObject {
     private init() {}
 
     func cachedFileURL(for song: Song) -> URL? {
-        let url = fileURL(for: song)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        // Touch mtime for LRU ordering
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
-        return url
+        // Match any known audio extension cached for this UID (handles lossless -> mp3 fallback)
+        let candidates = Array(Set([song.ext.lowercased(), "flac", "mp3", "m4a", "aac", "wav"]))
+        for ext in candidates where !ext.isEmpty {
+            let url = fileURL(forUID: song.uid, ext: ext)
+            if FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+                return url
+            }
+        }
+        return nil
     }
 
     /// Starts downloading the full track in the background so seeking becomes instantaneous.
@@ -32,7 +37,9 @@ final class StreamCacheManager: ObservableObject {
         if cachedFileURL(for: song) != nil { return }
         if activeTasks[song.uid] != nil { return }
 
-        let dest = fileURL(for: song)
+        let urlExt = streamURL.pathExtension.lowercased()
+        let realExt = ["flac", "mp3", "m4a", "aac", "wav", "ogg", "opus"].contains(urlExt) ? urlExt : song.ext
+        let dest = fileURL(forUID: song.uid, ext: realExt)
         let uid = song.uid
 
         let task = Task<URL?, Never> { [weak self] in
@@ -121,11 +128,11 @@ final class StreamCacheManager: ObservableObject {
         }
     }
 
-    private func fileURL(for song: Song) -> URL {
-        let safeUID = song.uid
+    private func fileURL(forUID uid: String, ext: String) -> URL {
+        let safeUID = uid
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
-        let ext = song.ext.isEmpty ? "mp3" : song.ext.lowercased()
-        return cacheDir.appendingPathComponent("\(safeUID).\(ext)")
+        let cleanExt = ext.isEmpty ? "mp3" : ext.lowercased()
+        return cacheDir.appendingPathComponent("\(safeUID).\(cleanExt)")
     }
 }

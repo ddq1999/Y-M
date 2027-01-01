@@ -251,7 +251,7 @@ final class AudioPlayerService: ObservableObject {
         let nowSec = livePlayerSeconds() ?? clock.currentTime
         clock.anchor(at: nowSec)
         isPlaying = true
-        player.playImmediately(atRate: 1.0)
+        player.play()
         updateNowPlayingInfo()
     }
 
@@ -295,8 +295,7 @@ final class AudioPlayerService: ObservableObject {
                         self.updateActiveLyric(at: actual)
                     }
                     if shouldResume {
-                        // Start rendering audio right away instead of waiting seconds to refill full buffer.
-                        player.playImmediately(atRate: 1.0)
+                        player.play()
                     }
                     self.updateNowPlayingInfo()
                 }
@@ -406,18 +405,20 @@ final class AudioPlayerService: ObservableObject {
     private func startPlayback(for song: Song, allowFallback: Bool) async {
         cleanupPlayerObservers()
 
-        // 1. Offline downloaded file
+        // 1. Offline downloaded file (precise timing enabled)
         if let localURL = DownloadManager.shared.localAudioURL(for: song.uid) {
             isPlayingLocalFile = true
-            let item = AVPlayerItem(url: localURL)
+            let asset = AVURLAsset(url: localURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            let item = AVPlayerItem(asset: asset)
             attachAndPlay(item: item, song: song, allowFallback: false)
             return
         }
 
-        // 2. Previously cached stream file (instant start + instant seek)
+        // 2. Previously cached stream file (instant start + instant seek + precise timing)
         if let cachedURL = StreamCacheManager.shared.cachedFileURL(for: song) {
             isPlayingLocalFile = true
-            let item = AVPlayerItem(url: cachedURL)
+            let asset = AVURLAsset(url: cachedURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            let item = AVPlayerItem(asset: asset)
             attachAndPlay(item: item, song: song, allowFallback: allowFallback)
             return
         }
@@ -444,9 +445,12 @@ final class AudioPlayerService: ObservableObject {
 
         StreamCacheManager.shared.startPreCache(song: song, streamURL: streamURL, headers: headers)
 
-        let asset = AVURLAsset(url: streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let asset = AVURLAsset(url: streamURL, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": headers,
+            AVURLAssetPreferPreciseDurationAndTimingKey: true
+        ])
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 1.5
+        item.preferredForwardBufferDuration = 2.0
         attachAndPlay(item: item, song: song, allowFallback: allowFallback)
     }
 
@@ -454,7 +458,8 @@ final class AudioPlayerService: ObservableObject {
         guard let song = currentSong else { return }
         cleanupPlayerObservers()
         isPlayingLocalFile = true
-        let item = AVPlayerItem(url: localURL)
+        let asset = AVURLAsset(url: localURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let item = AVPlayerItem(asset: asset)
         attachAndPlay(item: item, song: song, allowFallback: false, initialSeek: targetSec, autoStart: resumePlayback)
     }
 
@@ -482,9 +487,12 @@ final class AudioPlayerService: ObservableObject {
                 guard currentSong?.uid == original.uid, !Task.isCancelled else { return }
                 let headers = await LenoSourceService.shared.headers(for: best.source)
                 StreamCacheManager.shared.startPreCache(song: original, streamURL: url, headers: headers)
-                let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                let asset = AVURLAsset(url: url, options: [
+                    "AVURLAssetHTTPHeaderFieldsKey": headers,
+                    AVURLAssetPreferPreciseDurationAndTimingKey: true
+                ])
                 let item = AVPlayerItem(asset: asset)
-                item.preferredForwardBufferDuration = 1.5
+                item.preferredForwardBufferDuration = 2.0
                 infoBanner = "已自动切换至 \(best.sourceDisplayName) 播放"
                 attachAndPlay(item: item, song: original, allowFallback: false)
                 // Keep lyrics in sync with the fallback audio master!
@@ -545,8 +553,11 @@ final class AudioPlayerService: ObservableObject {
     ) {
         if player == nil {
             player = AVPlayer(playerItem: item)
-            player?.automaticallyWaitsToMinimizeStalling = false
+            // CRITICAL: Keep true so AVPlayer's timebase only advances once real audio frames are ready to render.
+            // Setting false + playImmediately causes player.currentTime() to run ahead of audible sound!
+            player?.automaticallyWaitsToMinimizeStalling = true
         } else {
+            player?.automaticallyWaitsToMinimizeStalling = true
             player?.replaceCurrentItem(with: item)
         }
 
@@ -593,7 +604,7 @@ final class AudioPlayerService: ObservableObject {
                             Task { @MainActor in
                                 self.clock.update(time: initialSeek)
                                 self.updateActiveLyric(at: initialSeek)
-                                if autoStart { self.player?.playImmediately(atRate: 1.0) }
+                                if autoStart { self.player?.play() }
                                 self.updateNowPlayingInfo()
                             }
                         }
@@ -659,7 +670,7 @@ final class AudioPlayerService: ObservableObject {
         }
 
         if initialSeek == nil && autoStart {
-            player?.playImmediately(atRate: 1.0)
+            player?.play()
             clock.anchor(at: 0)
             isPlaying = true
         } else if !autoStart {
@@ -793,13 +804,19 @@ final class AudioPlayerService: ObservableObject {
         }
     }
 
+    /// Real hardware audio output latency (e.g. ~0.02s speaker, ~0.20s Bluetooth/AirPods).
+    var hardwareOutputLatency: TimeInterval {
+        let lat = AVAudioSession.sharedInstance().outputLatency
+        return lat.isFinite ? min(max(lat, 0), 0.6) : 0
+    }
+
     private func updateActiveLyric(at time: TimeInterval) {
         guard !lyrics.isEmpty else {
             activeLyricIndex = nil
             return
         }
-        // Tiny +0.04s visual lead for exact on-beat feel without jumping early.
-        let effectiveTime = time + effectiveLyricOffset + 0.04
+        // Compensate hardware output latency so lyrics match what your ears actually hear.
+        let effectiveTime = max(0, time - hardwareOutputLatency + effectiveLyricOffset)
         var found: Int? = nil
         for i in lyrics.indices {
             if lyrics[i].time <= effectiveTime {

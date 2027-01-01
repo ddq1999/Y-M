@@ -98,7 +98,7 @@ enum LyricParser {
         }
 
         lines.sort { $0.time < $1.time }
-        return fixWordTimings(lines)
+        return fixWordTimings(lines, kuwoRelative: scale.isActive)
     }
 
     private static func detectOffsetSeconds(in text: String) -> TimeInterval {
@@ -186,7 +186,7 @@ enum LyricParser {
     }
 
     /// Normalizes relative vs absolute word timestamps and clamps monotonicity.
-    private static func fixWordTimings(_ lines: [LyricLine]) -> [LyricLine] {
+    private static func fixWordTimings(_ lines: [LyricLine], kuwoRelative: Bool) -> [LyricLine] {
         var result = lines
         for i in result.indices {
             guard !result[i].words.isEmpty else { continue }
@@ -195,7 +195,7 @@ enum LyricParser {
             let lineDur = max(0.5, nextStart - lineStart)
 
             let firstStart = result[i].words.first!.start
-            let isRelative = firstStart + 0.35 < lineStart && result[i].words.last!.start <= lineDur * 1.45 + 1.5
+            let isRelative = kuwoRelative || (firstStart + 0.35 < lineStart && result[i].words.last!.start <= lineDur * 1.45 + 1.5)
 
             var fixed: [LyricWord] = []
             var prevStart = lineStart
