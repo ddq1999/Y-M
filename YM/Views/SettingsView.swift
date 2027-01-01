@@ -90,7 +90,7 @@ struct SettingsView: View {
                 }
 
                 Section("关于 Y M") {
-                    LabeledContent("版本", value: "1.0.0")
+                    LabeledContent("版本", value: appVersionDisplay)
                     LabeledContent("最低系统", value: "iOS / iPadOS 18.0")
                     Text("音源模块复用自开源项目 LenoMusic / LenoMusicSources（cheng8214），通过内嵌 LenoLang 纯 C 虚拟机加载与热更新。仅供个人学习与已购内容管理使用。")
                         .font(.caption)
@@ -102,5 +102,11 @@ struct SettingsView: View {
             }
             .navigationTitle("设置")
         }
+    }
+
+    private var appVersionDisplay: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "v\(short) (\(build))"
     }
 }
