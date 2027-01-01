@@ -1,8 +1,20 @@
 import SwiftUI
 import SwiftData
+import UIKit
+
+final class YMAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        application.beginReceivingRemoteControlEvents()
+        return true
+    }
+}
 
 @main
 struct YMApp: App {
+    @UIApplicationDelegateAdaptor(YMAppDelegate.self) private var appDelegate
     @StateObject private var sourceService = LenoSourceService.shared
     @StateObject private var player = AudioPlayerService.shared
     @StateObject private var downloads = DownloadManager.shared
@@ -32,6 +44,11 @@ struct YMApp: App {
                 .environmentObject(downloads)
                 .environmentObject(libraryStore)
                 .tint(Color(red: 0.98, green: 0.24, blue: 0.36))
+                .onOpenURL { _ in
+                    if player.currentSong != nil {
+                        player.isNowPlayingPresented = true
+                    }
+                }
                 .task {
                     let ctx = sharedModelContainer.mainContext
                     player.attachModelContext(ctx)
