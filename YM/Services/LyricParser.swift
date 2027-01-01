@@ -13,6 +13,7 @@ import Foundation
 enum LyricParser {
     private static let lineTimeRegex = try! NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#)
     private static let kuwoScaleRegex = try! NSRegularExpression(pattern: #"\[kuwo:([0-7]+)\]"#)
+    private static let offsetRegex = try! NSRegularExpression(pattern: #"\[offset:([+-]?\d+)\]"#)
     private static let wordTagRegex = try! NSRegularExpression(pattern: #"<(-?\d+),(-?\d+)>"#)
 
     private struct KuwoScale {
@@ -27,6 +28,7 @@ enum LyricParser {
             .replacingOccurrences(of: "\r", with: "\n")
 
         let scale = detectKuwoScale(in: normalized)
+        let lrcOffsetSec = detectOffsetSeconds(in: normalized)
         var lines: [LyricLine] = []
 
         for rawLine in normalized.components(separatedBy: "\n") {
@@ -49,7 +51,8 @@ enum LyricParser {
                     let val = TimeInterval(fracStr) ?? 0
                     frac = fracStr.count == 3 ? val / 1000.0 : (fracStr.count == 2 ? val / 100.0 : val / 10.0)
                 }
-                let secs = (TimeInterval(minStr) ?? 0) * 60 + (TimeInterval(secStr) ?? 0) + frac
+                let rawSecs = (TimeInterval(minStr) ?? 0) * 60 + (TimeInterval(secStr) ?? 0) + frac
+                let secs = max(0, rawSecs - lrcOffsetSec)
                 timestamps.append(secs)
             }
 
@@ -96,6 +99,15 @@ enum LyricParser {
 
         lines.sort { $0.time < $1.time }
         return fixWordTimings(lines)
+    }
+
+    private static func detectOffsetSeconds(in text: String) -> TimeInterval {
+        let ns = text as NSString
+        guard let m = offsetRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              let ms = Double(ns.substring(with: m.range(at: 1))) else {
+            return 0
+        }
+        return ms / 1000.0
     }
 
     /// Detects Kuwo `[kuwo:NNN]` octal scale header.

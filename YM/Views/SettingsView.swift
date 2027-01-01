@@ -86,6 +86,13 @@ struct SettingsView: View {
                             Text(mode.title).tag(mode)
                         }
                     }
+                    Stepper(
+                        String(format: "歌词提前偏移：%+.1f 秒", player.lyricTimeOffset),
+                        value: $player.lyricTimeOffset,
+                        in: -2.0...2.0,
+                        step: 0.1
+                    )
+                    LabeledContent("后台音频模式", value: player.audioSessionCategoryName.contains("Playback") ? "已激活 (Playback)" : player.audioSessionCategoryName)
                 }
 
                 Section("存储空间") {

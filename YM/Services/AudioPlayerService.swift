@@ -31,12 +31,22 @@ final class AudioPlayerService: ObservableObject {
     @Published var infoBanner: String?
     @Published var isNowPlayingPresented = false
     @Published var lyricMode: LyricMode = .both
+    /// User-adjustable lyric timing offset in seconds (positive = lyrics appear earlier).
+    @Published var lyricTimeOffset: TimeInterval = UserDefaults.standard.object(forKey: "ym.lyricOffset") as? Double ?? 0.25 {
+        didSet {
+            UserDefaults.standard.set(lyricTimeOffset, forKey: "ym.lyricOffset")
+            updateActiveLyric(at: currentTime)
+        }
+    }
+    @Published private(set) var audioSessionCategoryName: String = ""
 
     private var player: AVPlayer?
     private var timeObserver: Any?
+    private var lyricTickObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var modelContext: ModelContext?
@@ -60,13 +70,27 @@ final class AudioPlayerService: ObservableObject {
     // MARK: - Audio Session, Interruptions & Remote Commands
 
     private func configureAudioSession() {
+        ensureAudioSessionActive()
+    }
+
+    /// Configures `.playback` for background / lock-screen / Dynamic Island playback.
+    /// IMPORTANT: Do NOT pass `.allowAirPlay` with `.playback` — Apple only allows `.allowAirPlay`
+    /// with `.playAndRecord` and throws OSStatus -50 on `.playback` (which silently falls back to
+    /// `.soloAmbient` and mutes background audio!). AirPlay is enabled automatically on `.playback`.
+    func ensureAudioSessionActive() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [.allowAirPlay])
+            try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
             try session.setActive(true)
         } catch {
-            print("[YM] AudioSession error: \(error)")
+            do {
+                try session.setCategory(.playback, mode: .default)
+                try session.setActive(true)
+            } catch {
+                print("[YM] AudioSession fallback error: \(error)")
+            }
         }
+        audioSessionCategoryName = session.category.rawValue
     }
 
     private func configureSessionNotifications() {
@@ -89,6 +113,7 @@ final class AudioPlayerService: ObservableObject {
                     self.updateNowPlayingInfo()
                 case .ended:
                     if options.contains(.shouldResume) {
+                        self.ensureAudioSessionActive()
                         self.resume()
                     }
                 @unknown default:
@@ -108,6 +133,16 @@ final class AudioPlayerService: ObservableObject {
                   reason == .oldDeviceUnavailable else { return }
             Task { @MainActor in
                 self?.pause()
+            }
+        }
+
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.ensureAudioSessionActive()
             }
         }
     }
@@ -155,6 +190,7 @@ final class AudioPlayerService: ObservableObject {
         }
 
         playTask?.cancel()
+        ensureAudioSessionActive()
         StreamCacheManager.shared.cancelPreCache(exceptUID: song.uid)
         attemptedFallbackUID = nil
         isSeeking = false
@@ -200,11 +236,11 @@ final class AudioPlayerService: ObservableObject {
     }
 
     func resume() {
+        ensureAudioSessionActive()
         guard let player else {
             if let song = currentSong { play(song: song) }
             return
         }
-        try? AVAudioSession.sharedInstance().setActive(true)
         let nowSec = livePlayerSeconds() ?? currentTime
         syncAnchorTime = nowSec
         syncAnchorDate = Date()
@@ -579,22 +615,33 @@ final class AudioPlayerService: ObservableObject {
             }
         }
 
+        // 1. UI scrubber clock (4Hz) — keeps progress bar smooth without spamming SwiftUI diffs
         timeObserver = player?.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.2, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self, !self.isSeeking else { return }
                 let sec = time.seconds
                 guard sec.isFinite && sec >= 0 else { return }
-                if abs(sec - self.currentTime) >= 0.06 {
-                    self.currentTime = sec
-                    self.syncAnchorTime = sec
-                    self.syncAnchorDate = Date()
-                }
+                self.currentTime = sec
+                self.syncAnchorTime = sec
+                self.syncAnchorDate = Date()
                 if let dur = self.player?.currentItem?.duration.seconds, dur.isFinite && dur > 0, abs(dur - self.duration) > 0.4 {
                     self.duration = dur
                 }
+            }
+        }
+
+        // 2. High-precision lyric line tracker (20Hz) — only publishes when crossing a line boundary (0 extra redraws!)
+        lyricTickObserver = player?.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.05, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, !self.isSeeking else { return }
+                let sec = time.seconds
+                guard sec.isFinite && sec >= 0 else { return }
                 self.updateActiveLyric(at: sec)
             }
         }
@@ -630,6 +677,10 @@ final class AudioPlayerService: ObservableObject {
         if let obs = timeObserver {
             player?.removeTimeObserver(obs)
             timeObserver = nil
+        }
+        if let lobs = lyricTickObserver {
+            player?.removeTimeObserver(lobs)
+            lyricTickObserver = nil
         }
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -692,9 +743,11 @@ final class AudioPlayerService: ObservableObject {
             activeLyricIndex = nil
             return
         }
+        // Account for user offset + tiny visual lead (+0.12s) so the upcoming line arrives right on beat.
+        let effectiveTime = time + lyricTimeOffset + 0.12
         var found: Int? = nil
         for i in lyrics.indices {
-            if lyrics[i].time <= time + 0.08 {
+            if lyrics[i].time <= effectiveTime {
                 found = i
             } else {
                 break

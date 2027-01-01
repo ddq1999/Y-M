@@ -9,6 +9,7 @@ struct LyricsView: View {
     @EnvironmentObject private var player: AudioPlayerService
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var userScrolling = false
+    @State private var showTimingAdjust = false
     @State private var resumeScrollTask: Task<Void, Never>?
 
     private var hasAnyTranslation: Bool {
@@ -49,7 +50,8 @@ struct LyricsView: View {
                                     userScrolling: userScrolling,
                                     isActuallyPlaying: player.isActuallyPlaying,
                                     anchorTime: player.syncAnchorTime,
-                                    anchorDate: player.syncAnchorDate
+                                    anchorDate: player.syncAnchorDate,
+                                    lyricOffset: player.lyricTimeOffset
                                 )
                                 .id(line.id)
                                 .onTapGesture {
@@ -94,7 +96,7 @@ struct LyricsView: View {
                     )
                     .onChange(of: player.activeLyricIndex) { _, newIdx in
                         guard !userScrolling, let newIdx, player.lyrics.indices.contains(newIdx) else { return }
-                        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.6)) {
+                        withAnimation(.timingCurve(0.20, 1.0, 0.32, 1.0, duration: 0.40)) {
                             proxy.scrollTo(player.lyrics[newIdx].id, anchor: UnitPoint(x: 0.5, y: 0.30))
                         }
                     }
@@ -106,28 +108,83 @@ struct LyricsView: View {
                 }
             }
 
-            // Floating quick translation pill (only when the song actually has bilingual lyrics)
-            if hasAnyTranslation {
-                Button {
-                    let gen = UIImpactFeedbackGenerator(style: .soft)
-                    gen.impactOccurred()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        player.cycleLyricMode()
+            // Floating quick controls: timing offset nudge & bilingual toggle
+            if !player.lyrics.isEmpty {
+                HStack(spacing: 8) {
+                    if showTimingAdjust {
+                        HStack(spacing: 8) {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                player.lyricTimeOffset = max(-2.0, (player.lyricTimeOffset - 0.1).roundedToTenth)
+                            } label: {
+                                Text("-0.1s")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                            }
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                player.lyricTimeOffset = 0.25
+                            } label: {
+                                Text(String(format: "%+.1fs", player.lyricTimeOffset))
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                player.lyricTimeOffset = min(2.0, (player.lyricTimeOffset + 0.1).roundedToTenth)
+                            } label: {
+                                Text("+0.1s")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                            }
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "translate")
-                            .font(.caption2.weight(.bold))
-                        Text(player.lyricMode.title)
-                            .font(.caption2.weight(.bold))
+
+                    Button {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                            showTimingAdjust.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "timer")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 28, height: 28)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
                     }
-                    .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+                    .buttonStyle(.plain)
+
+                    if hasAnyTranslation {
+                        Button {
+                            let gen = UIImpactFeedbackGenerator(style: .soft)
+                            gen.impactOccurred()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                player.cycleLyricMode()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "translate")
+                                    .font(.caption2.weight(.bold))
+                                Text(player.lyricMode.title)
+                                    .font(.caption2.weight(.bold))
+                            }
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 0.6))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
                 .padding(.trailing, 20)
                 .padding(.bottom, 12)
             }
@@ -145,6 +202,7 @@ private struct LyricRowView: View, Equatable {
     let isActuallyPlaying: Bool
     let anchorTime: TimeInterval
     let anchorDate: Date
+    let lyricOffset: TimeInterval
 
     static func == (lhs: LyricRowView, rhs: LyricRowView) -> Bool {
         if lhs.line.id != rhs.line.id ||
@@ -158,7 +216,8 @@ private struct LyricRowView: View, Equatable {
         if lhs.isActive && lhs.line.hasWordTiming && lhs.lyricMode != .trans {
             return lhs.isActuallyPlaying == rhs.isActuallyPlaying &&
                 lhs.anchorTime == rhs.anchorTime &&
-                lhs.anchorDate == rhs.anchorDate
+                lhs.anchorDate == rhs.anchorDate &&
+                lhs.lyricOffset == rhs.lyricOffset
         }
         return true
     }
@@ -186,7 +245,8 @@ private struct LyricRowView: View, Equatable {
                         fontSize: baseFontSize,
                         isActuallyPlaying: isActuallyPlaying,
                         anchorTime: anchorTime,
-                        anchorDate: anchorDate
+                        anchorDate: anchorDate,
+                        lyricOffset: lyricOffset
                     )
                 } else {
                     Text(line.text)
@@ -206,8 +266,8 @@ private struct LyricRowView: View, Equatable {
         }
         .scaleEffect(scale, anchor: .leading)
         .blur(radius: blurRadius)
-        .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.42), value: isActive)
-        .animation(.easeOut(duration: 0.25), value: userScrolling)
+        .animation(.timingCurve(0.20, 1.0, 0.32, 1.0, duration: 0.28), value: isActive)
+        .animation(.easeOut(duration: 0.22), value: userScrolling)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -221,11 +281,12 @@ private struct WordSyncedText: View {
     let isActuallyPlaying: Bool
     let anchorTime: TimeInterval
     let anchorDate: Date
+    let lyricOffset: TimeInterval
 
     var body: some View {
         TimelineView(.animation(paused: !isActuallyPlaying)) { context in
             let elapsed = isActuallyPlaying ? max(0, context.date.timeIntervalSince(anchorDate)) : 0
-            let now = anchorTime + elapsed
+            let now = anchorTime + elapsed + lyricOffset
 
             Text(buildAttributedLine(at: now))
                 .font(.system(size: fontSize, weight: .heavy, design: .rounded))
@@ -270,5 +331,11 @@ private struct WordSyncedText: View {
             }
         }
         return result
+    }
+}
+
+private extension Double {
+    var roundedToTenth: Double {
+        (self * 10.0).rounded() / 10.0
     }
 }
