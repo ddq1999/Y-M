@@ -1,0 +1,44 @@
+import SwiftUI
+import SwiftData
+
+@main
+struct YMApp: App {
+    @StateObject private var sourceService = LenoSourceService.shared
+    @StateObject private var player = AudioPlayerService.shared
+    @StateObject private var downloads = DownloadManager.shared
+
+    var sharedModelContainer: ModelContainer = {
+        let schema = Schema([
+            FavoriteSong.self,
+            PlayHistoryItem.self,
+            UserPlaylist.self,
+            PlaylistTrack.self,
+            DownloadedTrack.self
+        ])
+        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
+        do {
+            return try ModelContainer(for: schema, configurations: [config])
+        } catch {
+            fatalError("Could not create ModelContainer: \(error)")
+        }
+    }()
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environmentObject(sourceService)
+                .environmentObject(player)
+                .environmentObject(downloads)
+                .tint(Color(red: 0.98, green: 0.24, blue: 0.36))
+                .task {
+                    let ctx = sharedModelContainer.mainContext
+                    player.attachModelContext(ctx)
+                    downloads.attachModelContext(ctx)
+                    await sourceService.bootstrap()
+                    // Silent background check for hot-updated sources.bin
+                    await sourceService.checkForUpdates(autoInstall: false)
+                }
+        }
+        .modelContainer(sharedModelContainer)
+    }
+}

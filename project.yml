@@ -1,0 +1,143 @@
+name: YM
+options:
+  bundleIdPrefix: com.ddq1999
+  deploymentTarget:
+    iOS: '18.0'
+  generateEmptyDirectories: true
+  minimumXcodeGenVersion: '2.38.0'
+
+settings:
+  base:
+    MARKETING_VERSION: '1.0.0'
+    CURRENT_PROJECT_VERSION: '1'
+    SWIFT_VERSION: '5.0'
+    CLANG_C_LANGUAGE_STANDARD: gnu11
+    ENABLE_BITCODE: NO
+    DEAD_CODE_STRIPPING: YES
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ''
+
+targets:
+  YM:
+    type: application
+    platform: iOS
+    deploymentTarget: '18.0'
+    info:
+      path: Resources/Info.plist
+    sources:
+      - path: YM
+      - path: Bridge
+      - path: Vendor/crypto_native/crypto_native.c
+      - path: Vendor/zlib_native/zlib_dll.c
+      - path: Vendor/leno_vm/src/module/ffi/leno_ffi_arm64.c
+      - path: Vendor/leno_vm/src/error.c
+      - path: Vendor/leno_vm/src/scope.c
+      - path: Vendor/leno_vm/src/gc.c
+      - path: Vendor/leno_vm/src/value.c
+      - path: Vendor/leno_vm/src/string_table.c
+      - path: Vendor/leno_vm/src/object/object_string.c
+      - path: Vendor/leno_vm/src/object/method_table.c
+      - path: Vendor/leno_vm/src/object/object_array.c
+      - path: Vendor/leno_vm/src/object/object_dict.c
+      - path: Vendor/leno_vm/src/object/object_number.c
+      - path: Vendor/leno_vm/src/object/object_file.c
+      - path: Vendor/leno_vm/src/object/object_socket.c
+      - path: Vendor/leno_vm/src/object/object_struct.c
+      - path: Vendor/leno_vm/src/object/object_face.c
+      - path: Vendor/leno_vm/src/object/object_cstruct.c
+      - path: Vendor/leno_vm/src/object/object_thread.c
+      - path: Vendor/leno_vm/src/object/object_frozen.c
+      - path: Vendor/leno_vm/src/bound_method.c
+      - path: Vendor/leno_vm/src/coroutine.c
+      - path: Vendor/leno_vm/src/vm/vm.c
+      - path: Vendor/leno_vm/src/debug.c
+      - path: Vendor/leno_vm/src/type.c
+      - path: Vendor/leno_vm/src/native.c
+      - path: Vendor/leno_vm/src/bigint.c
+      - path: Vendor/leno_vm/src/module_loader.c
+      - path: Vendor/leno_vm/src/module_dispatch.c
+      - path: Vendor/leno_vm/src/module_symbol_table/module_symbol_table.c
+      - path: Vendor/leno_vm/src/module.c
+      - path: Vendor/leno_vm/src/module/io/io.c
+      - path: Vendor/leno_vm/src/module/types/types.c
+      - path: Vendor/leno_vm/src/module/times/times.c
+      - path: Vendor/leno_vm/src/module/arrays/arrays.c
+      - path: Vendor/leno_vm/src/module/strings/strings.c
+      - path: Vendor/leno_vm/src/module/maths/maths.c
+      - path: Vendor/leno_vm/src/module/dicts/dicts.c
+      - path: Vendor/leno_vm/src/module/structs/structs.c
+      - path: Vendor/leno_vm/src/module/cstructs/cstructs.c
+      - path: Vendor/leno_vm/src/module/rands/rands.c
+      - path: Vendor/leno_vm/src/module/files/files.c
+      - path: Vendor/leno_vm/src/module/asyncs/asyncs.c
+      - path: Vendor/leno_vm/src/module/dirs/dirs.c
+      - path: Vendor/leno_vm/src/module/jsons/jsons.c
+      - path: Vendor/leno_vm/src/module/sockets/sockets.c
+      - path: Vendor/leno_vm/src/module/tls/tls.c
+      - path: Vendor/leno_vm/src/module/ffi/ffi.c
+      - path: Vendor/leno_vm/src/module/threads/threads.c
+      - path: Vendor/leno_vm/src/module/reflect/reflect.c
+      - path: Vendor/leno_vm/src/module/modules/modules.c
+      - path: Vendor/leno_vm/src/module/bytes/bytes.c
+      - path: Vendor/leno_vm/src/module/assert/assert.c
+      - path: Vendor/leno_vm/src/module/sys/sys.c
+      - path: Vendor/leno_vm/src/module/regexs/regexs.c
+      - path: Vendor/leno_vm/src/platform/platform_thread.c
+      - path: Vendor/leno_vm/src/platform/platform_path.c
+      - path: Vendor/leno_vm/src/serialize/serialize.c
+      - path: Vendor/leno_vm/src/bytecode_verify.c
+      - path: Vendor/leno_vm/src/dce.c
+      - path: Resources/Assets.xcassets
+      - path: Resources/plugins
+        type: folder
+      - path: Resources/cacert.pem
+        optional: false
+    settings:
+      base:
+        PRODUCT_NAME: YM
+        PRODUCT_BUNDLE_IDENTIFIER: com.ddq1999.ym
+        TARGETED_DEVICE_FAMILY: '1,2'
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/Bridge/YMBridge.h
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - $(inherited)
+          - LENO_IOS_STATIC_FFI=1
+          - _DARWIN_C_SOURCE=1
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/Vendor/leno_vm/src
+          - $(SRCROOT)/Vendor/leno_vm
+          - $(SRCROOT)/Bridge
+          - $(SRCROOT)/build/curl-ios/include
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/build/curl-ios/lib
+        OTHER_CFLAGS:
+          - $(inherited)
+          - -Wno-shorten-64-to-32
+          - -Wno-unused-function
+          - -Wno-unused-variable
+          - -Wno-sign-compare
+          - -Wno-incompatible-pointer-types-discards-qualifiers
+          - -Wno-format-truncation
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lcurl
+          - -lmbedtls
+          - -lmbedx509
+          - -lmbedcrypto
+          - -lz
+          - -liconv
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
+      - sdk: MediaPlayer.framework
+      - sdk: SwiftData.framework
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: CoreFoundation.framework
+      - sdk: CFNetwork.framework

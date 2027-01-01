@@ -1,0 +1,67 @@
+workflows:
+  ym-unsigned-ipa:
+    name: Y M Unsigned IPA (iOS / iPadOS 18+)
+    max_build_duration: 45
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        IOS_DEPLOYMENT_TARGET: "18.0"
+        BUNDLE_ID: "com.ddq1999.ym"
+    cache:
+      cache_paths:
+        - build/curl-ios
+    scripts:
+      - name: Install build tools (xcodegen, cmake, ninja)
+        script: |
+          set -euo pipefail
+          which xcodegen >/dev/null 2>&1 || brew install xcodegen
+          which cmake >/dev/null 2>&1 || brew install cmake
+          which ninja >/dev/null 2>&1 || brew install ninja
+      - name: Build static libcurl + mbedTLS for iOS arm64
+        script: |
+          set -euo pipefail
+          chmod +x scripts/build_curl_ios.sh
+          ./scripts/build_curl_ios.sh
+      - name: Ensure Mozilla CA bundle
+        script: |
+          set -euo pipefail
+          if [ ! -f Resources/cacert.pem ]; then
+            curl -fsSL https://curl.se/ca/cacert.pem -o Resources/cacert.pem
+          fi
+          ls -lh Resources/cacert.pem
+      - name: Generate Xcode project with XcodeGen
+        script: |
+          set -euo pipefail
+          xcodegen generate
+          ls -la YM.xcodeproj
+      - name: Build unsigned Release app (iphoneos arm64)
+        script: |
+          set -euo pipefail
+          xcodebuild \
+            -project YM.xcodeproj \
+            -scheme YM \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+      - name: Package unsigned IPA for sideloading (全能签)
+        script: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/YM.app"
+          test -d "$APP_PATH"
+          rm -rf build/ipa Payload
+          mkdir -p build/ipa Payload
+          cp -R "$APP_PATH" Payload/YM.app
+          zip -r -9 build/ipa/YM-unsigned.ipa Payload >/dev/null
+          rm -rf Payload
+          ls -lh build/ipa/YM-unsigned.ipa
+    artifacts:
+      - build/ipa/*.ipa
