@@ -73,6 +73,7 @@ workflows:
               pl = plistlib.load(f)
           print("Verified Info.plist:", {k: pl.get(k) for k in ("CFBundleDisplayName","CFBundleShortVersionString","CFBundleVersion","UIBackgroundModes","NSAppTransportSecurity")})
           assert "audio" in (pl.get("UIBackgroundModes") or []), "Missing UIBackgroundModes=audio!"
+          assert "UIApplicationSceneManifest" in pl, "Missing UIApplicationSceneManifest!"
           assert pl.get("CFBundleDisplayName") == "Y M", f"Bad display name: {pl.get('CFBundleDisplayName')}"
           assert pl.get("CFBundleShortVersionString") == sys.argv[2], f"Version mismatch: {pl.get('CFBundleShortVersionString')} != {sys.argv[2]}"
           assert (pl.get("NSAppTransportSecurity") or {}).get("NSAllowsArbitraryLoads") is True, "Missing ATS NSAllowsArbitraryLoads!"
